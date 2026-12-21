@@ -275,9 +275,7 @@ function renderTo(target, opts) {
   bc.setTransform(1, 0, 0, 1, 0, 0); bc.clearRect(0, 0, W, H);
   const T = state.design.imgLeft.T0 * state.thick;
   const blurPx = (state.style === 'hair' ? 0.03 : 0.04 + 0.16 * state.soft) * T * k;
-  bc.filter = `blur(${blurPx.toFixed(2)}px)`;
-  bc.drawImage(layer, 0, 0);
-  bc.filter = 'none';
+  blurInto(bc, layer, blurPx, W);
 
   c.setTransform(1, 0, 0, 1, 0, 0);
   c.save();
@@ -304,6 +302,36 @@ function renderTo(target, opts) {
     c.fillText('原眉 ◀ ▶ 设计', splitX, 25 * opts.unit);
   }
   return { vp, k };
+}
+
+// iOS 17 及更早的 Safari 不支持 ctx.filter（设置了也不生效），用像素实测判断
+const CANVAS_FILTER_OK = (() => {
+  if (new URLSearchParams(location.search).has('nofilter')) return false; // 测试兼容路径用
+  try {
+    const t = document.createElement('canvas'); t.width = t.height = 20;
+    const c = t.getContext('2d');
+    c.filter = 'blur(3px)';
+    c.fillRect(8, 8, 4, 4);
+    return c.getImageData(4, 10, 1, 1).data[3] > 0; // 方块外有颜色 = 模糊生效
+  } catch { return false; }
+})();
+
+/** 把 src 模糊后画到 dst。不支持 filter 时用阴影模糊：把图画到画布外，只让阴影落回画布 */
+function blurInto(dst, src, px, W) {
+  if (px < 0.3) { dst.drawImage(src, 0, 0); return; }
+  if (CANVAS_FILTER_OK) {
+    dst.filter = `blur(${px.toFixed(2)}px)`;
+    dst.drawImage(src, 0, 0);
+    dst.filter = 'none';
+    return;
+  }
+  const off = W + 50;
+  dst.save();
+  dst.shadowColor = state.color; // 眉形只有一种颜色、靠透明度做渐变，所以阴影颜色可以直接用色料色
+  dst.shadowBlur = px * 2; // shadowBlur ≈ 2 × CSS blur 半径
+  dst.shadowOffsetX = off;
+  dst.drawImage(src, -off, 0);
+  dst.restore();
 }
 
 function displayUnit() {
@@ -435,11 +463,30 @@ function exportImage() {
     c.fillStyle = 'rgba(255,255,255,.85)';
     c.fillText(wm + ' · 效果图仅供参考', out.width - pad * 2, H - pad);
   }
-  const a = document.createElement('a');
-  a.download = `眉形设计_${Date.now()}.jpg`;
-  a.href = out.toDataURL('image/jpeg', 0.92);
-  a.click();
+  showExport(out);
   return out;
+}
+
+/** 导出结果弹窗：手机长按图片存相册，或用系统分享（iOS 分享菜单里有"存储图像"） */
+function showExport(canvas) {
+  const url = canvas.toDataURL('image/jpeg', 0.92);
+  const name = `眉形设计_${Date.now()}.jpg`;
+  $('#exportImg').src = url;
+  $('#exportModal').hidden = false;
+  $('#exportDownload').onclick = () => {
+    const a = document.createElement('a');
+    a.download = name; a.href = url; a.click();
+  };
+  const shareBtn = $('#exportShare');
+  shareBtn.hidden = true;
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const file = new File([blob], name, { type: 'image/jpeg' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      shareBtn.hidden = false;
+      shareBtn.onclick = () => navigator.share({ files: [file], title: '眉形设计效果图' }).catch(() => {});
+    }
+  }, 'image/jpeg', 0.92);
 }
 
 // ---------- 控件 ----------
@@ -475,6 +522,8 @@ function bindControls() {
   $('#reset').addEventListener('click', () => { state.thick = 1; syncControls(); applyTemplate(state.tplKey || 'standard'); });
   $('#saveTpl').addEventListener('click', saveCurrentAsTemplate);
   $('#export').addEventListener('click', exportImage);
+  $('#exportClose').addEventListener('click', () => { $('#exportModal').hidden = true; });
+  $('#exportModal').addEventListener('click', (e) => { if (e.target.id === 'exportModal') $('#exportModal').hidden = true; });
   $('#styleSeg').addEventListener('click', (e) => { const s = e.target.dataset.style; if (s) { state.style = s; syncControls(); render(); } });
   $('#viewSeg').addEventListener('click', (e) => {
     const v = e.target.dataset.view; if (!v) return;
@@ -511,7 +560,7 @@ async function loadGallery() {
 }
 
 // 测试与调试入口
-window.__brow = { state, openPhoto, applyTemplate, exportImage, render, layer, blurLayer, geomOf, ready: null };
+window.__brow = { state, openPhoto, applyTemplate, exportImage, render, layer, blurLayer, geomOf, CANVAS_FILTER_OK, ready: null };
 
 window.__brow.ready = (async () => {
   bindControls(); refreshChips();

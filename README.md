@@ -31,7 +31,8 @@ python3 -m http.server 8765
 | 测量 | 以虹膜直径 11.7mm 为基准换算毫米：眉长、眉头间距、眉峰高低差、眉峰位置、眉尾是否低于眉头，超出常见范围时标红 |
 | 前后对比 | 拖动分割线，左边是原眉，右边是设计 |
 | 我的作品模板 | 把满意的设计存下来（按面部比例归一化），换一位客人可以一键套用。存在浏览器 localStorage 里 |
-| 导出 | "设计前 / 设计后"并排拼图，带门店水印和"效果图仅供参考"字样 |
+| 导出 | "设计前 / 设计后"并排拼图，带门店水印和"效果图仅供参考"字样。导出后弹窗显示图片：手机长按存相册；支持系统分享的手机会多一个"分享 / 存到相册"按钮；电脑点"下载文件" |
+| 旧版 iOS 兼容 | iOS 17 及更早的 Safari 不支持画布模糊，自动改用阴影模糊，雾眉边缘照样柔和。网址后加 `?nofilter` 可在电脑上强制走这条路径测试 |
 
 ## 目录
 
@@ -44,6 +45,7 @@ vendor/               MediaPipe 运行库、wasm、人脸模型（Apache-2.0）
 samples/              10 张示例照片和来源说明 credits.json
 docs/screenshots/     测试截图
 tests/e2e.mjs         自动化测试脚本（Playwright）
+tests/mobile.mjs      手机尺寸测试：模糊兼容路径、导出弹窗、下载
 ```
 
 ## 示例照片
@@ -72,6 +74,10 @@ npm i playwright && npx playwright install chromium
 python3 -m http.server 8765 &   # 在 brow-mvp 目录
 node tests/e2e.mjs               # 截图输出到 tests/shots/
 ```
+
+## 手机测试
+
+用 Safari（iPhone）或 Chrome（安卓）打开在线地址，不要在微信内置浏览器里打开（经常拦截 github.io）。
 
 ## 已知限制
 

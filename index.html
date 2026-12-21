@@ -70,6 +70,18 @@
     </aside>
   </main>
 
+  <div id="exportModal" class="modal" hidden>
+    <div class="modal-box">
+      <p class="modal-tip">📱 手机：<b>长按图片</b> → 存储到相册 / 保存图片</p>
+      <img id="exportImg" alt="导出的效果图" />
+      <div class="modal-actions">
+        <button id="exportShare" class="btn primary" hidden>分享 / 存到相册</button>
+        <button id="exportDownload" class="btn">下载文件</button>
+        <button id="exportClose" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="src/app.js"></script>
 </body>
 </html>
