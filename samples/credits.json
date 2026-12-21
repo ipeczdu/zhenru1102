@@ -1,0 +1,82 @@
+[
+ {
+  "id": "01",
+  "file": "face01.jpg",
+  "person": "Christina Koch",
+  "source": "https://commons.wikimedia.org/wiki/File:Jsc2023e0016435_alt.jpg",
+  "license": "Public domain",
+  "author": "Josh Valcarcel"
+ },
+ {
+  "id": "02",
+  "file": "face02.jpg",
+  "person": "Jessica Meir",
+  "source": "https://commons.wikimedia.org/wiki/File:Jessica_Meir_(portrait_crop).jpg",
+  "license": "Public domain",
+  "author": "Bill Ingalls"
+ },
+ {
+  "id": "03",
+  "file": "face03.jpg",
+  "person": "Jasmin Moghbeli",
+  "source": "https://commons.wikimedia.org/wiki/File:Jasmin_Moghbeli_official_portrait.jpg",
+  "license": "Public domain",
+  "author": "Bill Stafford"
+ },
+ {
+  "id": "04",
+  "file": "face04.jpg",
+  "person": "Jeanette Epps",
+  "source": "https://commons.wikimedia.org/wiki/File:Jsc2023e047050_alt_(cropped).jpg",
+  "license": "Public domain",
+  "author": "BILL STAFFORD // NASA JSC"
+ },
+ {
+  "id": "05",
+  "file": "face05.jpg",
+  "person": "Sunita Williams",
+  "source": "https://commons.wikimedia.org/wiki/File:Sunita_Williams_in_2018.jpg",
+  "license": "Public domain",
+  "author": "Robert Markowitz"
+ },
+ {
+  "id": "06",
+  "file": "face06.jpg",
+  "person": "Mae Jemison",
+  "source": "https://commons.wikimedia.org/wiki/File:Mae_Carol_Jemison.jpg",
+  "license": "Public domain",
+  "author": "NASA"
+ },
+ {
+  "id": "07",
+  "file": "face07.jpg",
+  "person": "Ellen Ochoa",
+  "source": "https://commons.wikimedia.org/wiki/File:Ellen_Ochoa.jpg",
+  "license": "Public domain",
+  "author": "NASA"
+ },
+ {
+  "id": "08",
+  "file": "face08.jpg",
+  "person": "Victor Glover",
+  "source": "https://commons.wikimedia.org/wiki/File:Jsc2023e0016433_alt.jpg",
+  "license": "Public domain",
+  "author": "Josh Valcarcel"
+ },
+ {
+  "id": "09",
+  "file": "face09.jpg",
+  "person": "Jonny Kim",
+  "source": "https://commons.wikimedia.org/wiki/File:Expedition_73_(jsc2024e067200_alt)_(cropped).jpg",
+  "license": "Public domain",
+  "author": "NASA Johnson Space Center / Josh Valcarcel – NASA – John"
+ },
+ {
+  "id": "10",
+  "file": "face10.jpg",
+  "person": "Raja Chari",
+  "source": "https://commons.wikimedia.org/wiki/File:Brig_Gen_Raja_J._Chari.jpg",
+  "license": "Public domain",
+  "author": "U.S. Air Force"
+ }
+]

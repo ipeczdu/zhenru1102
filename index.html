@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>AI 眉形设计 MVP</title>
+  <link rel="stylesheet" href="src/style.css" />
+</head>
+<body>
+  <header>
+    <h1>AI 眉形设计 <small>MVP</small></h1>
+    <span id="status">正在加载 AI 模型…</span>
+  </header>
+
+  <main>
+    <aside class="panel gallery">
+      <h2>客人照片</h2>
+      <label class="btn primary">📷 上传 / 拍照
+        <input id="upload" type="file" accept="image/*" capture="user" hidden />
+      </label>
+      <p class="hint">示例照片（公有领域，见 samples/credits.json）</p>
+      <div id="thumbs"></div>
+    </aside>
+
+    <section class="stage">
+      <div class="toolbar">
+        <div class="seg" id="viewSeg">
+          <button data-view="face" class="on">全脸</button>
+          <button data-view="brow">眉部特写</button>
+        </div>
+        <label class="chk"><input type="checkbox" id="showGuides" checked /> 三点定位线</label>
+        <label class="chk"><input type="checkbox" id="showHandles" checked /> 控制点</label>
+        <label class="chk"><input type="checkbox" id="compare" /> 前后对比</label>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="cv"></canvas>
+      </div>
+      <p class="hint">拖动 <b>圆点</b> 调整眉头 / 眉峰 / 眉尾，拖动 <b>眉毛内部</b> 整体移动。开启"前后对比"后拖动竖线。</p>
+    </section>
+
+    <aside class="panel controls">
+      <h2>眉形模板</h2>
+      <div id="tplList" class="chips"></div>
+
+      <h2>我的作品模板</h2>
+      <div id="myTplList" class="chips"></div>
+      <button id="saveTpl" class="btn">＋ 当前设计存为模板</button>
+
+      <h2>工艺与颜色</h2>
+      <div class="seg" id="styleSeg">
+        <button data-style="powder" class="on">雾眉</button>
+        <button data-style="hair">线条眉</button>
+        <button data-style="combo">雾+线</button>
+      </div>
+      <div id="colors" class="swatches"></div>
+      <label class="row">自定义 <input type="color" id="color" value="#5a3e2b" /></label>
+      <label class="row">浓淡 <input type="range" id="opacity" min="10" max="100" value="80" /></label>
+      <label class="row">粗细 <input type="range" id="thick" min="60" max="160" value="100" /></label>
+      <label class="row">柔和 <input type="range" id="soft" min="0" max="100" value="45" /></label>
+      <label class="chk"><input type="checkbox" id="mirror" checked /> 左右对称联动</label>
+      <button id="reset" class="btn">↺ 重新自动定位</button>
+
+      <h2>测量（估算）</h2>
+      <table id="measure"></table>
+      <p class="hint">以虹膜直径 11.7mm 为基准换算，误差约 ±10%，仅供参考。</p>
+
+      <h2>导出</h2>
+      <label class="row">门店水印 <input type="text" id="watermark" value="XX 纹绣工作室" /></label>
+      <button id="export" class="btn primary">⬇ 导出效果图</button>
+    </aside>
+  </main>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
