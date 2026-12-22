@@ -1,29 +1,59 @@
 import { FaceLandmarker, FilesetResolver } from '../vendor/vision_bundle.mjs';
-import { analyzeFace, designFromTemplate, browGeometry, TEMPLATES, dist } from './brow.js';
+import {
+  SIDES, SIDE_NAME, TEMPLATES, CONSTRAINT_TEXT, detectBase, frameFrom, buildBrow, autoDesign, constrain,
+  measure, toNorm, fromNorm, cloneDesign, cloneBase, add, sub, mul, dot, norm, dist, lerpP,
+} from './geometry.js';
+import { STYLES, drawPowder, drawHair } from './hair.js';
+import * as Archive from './archive.js';
 
 const $ = (s) => document.querySelector(s);
+const $$ = (s) => document.querySelectorAll(s);
 const cv = $('#cv');
-const ctx = cv.getContext('2d');
-const layer = document.createElement('canvas');
-const blurLayer = document.createElement('canvas');
-const SIDES = ['imgLeft', 'imgRight'];
-const SIDE_NAME = { imgLeft: '右眉(画面左)', imgRight: '左眉(画面右)' };
-const PIGMENTS = [
-  ['咖啡棕', '#5a3e2b'], ['灰棕', '#6b5a4e'], ['浅棕', '#8a6a50'],
-  ['摩卡', '#6e4b3a'], ['黑茶', '#3a2e28'], ['深灰', '#4a4644'],
-];
+const layerC = document.createElement('canvas');
+const blurC = document.createElement('canvas');
+const hairC = document.createElement('canvas');
 const MAX_SIDE = 1200;
-const MY_TPL_KEY = 'brow.myTemplates';
+const MY_TPL_KEY = 'brow.myTemplates.v2';
+const PIGMENTS = [['咖啡棕', '#5a3e2b'], ['灰棕', '#6b5a4e'], ['浅棕', '#8a6a50'], ['摩卡', '#6e4b3a'], ['黑茶', '#3a2e28'], ['深灰', '#4a4644']];
+
+const LAYERS = [
+  ['anchors', 'L1 基准点（灰组）'], ['lines', 'L1 比例线：中轴 / 水平线 / V 三角 / 尾向线'],
+  ['lower', 'L2 下缘线（绿）'], ['upper', 'L2 上轮廓'], ['spine', 'L2 眉脊线（红）'], ['axes', 'L2 峰轴 / 脊轴'],
+  ['l3', 'L3 毛流与色度'], ['handles', '四个拖动点'],
+];
+const ALL_ON = Object.fromEntries(LAYERS.map(([k]) => [k, true]));
+const MODE_LAYERS = {
+  pro: { ...ALL_ON },
+  client: { anchors: false, lines: false, lower: false, upper: false, spine: false, axes: false, l3: true, handles: true },
+};
+// 推荐动画分镜（文档第 8–15 条）
+const STAGES = [
+  ['s8', 0.0, 1.0, '基准锚点：原点 · 唇点 · 内外角 · 鼻翼 · 眉心'],
+  ['s9', 1.0, 1.4, '比例线：中轴 · 水平线 · 对称三角 · 尾向线'],
+  ['s10', 2.4, 1.1, '下缘骨架：眼轴 + 上眼皮弧度'],
+  ['s11', 3.5, 1.1, '眉峰落位，上轮廓展开'],
+  ['s12', 4.6, 1.3, '眉脊定型：视觉重心'],
+  ['s13', 5.9, 1.1, '峰轴 / 脊轴自动连到中线'],
+  ['s14', 7.0, 1.4, 'L3 毛流 / 色度叠加'],
+  ['s15', 8.4, 0.6, '设计师接管：拖动 头 · 峰 · 脊 · 尾'],
+];
+const ANIM_LEN = 10.0;
+const FULL = Object.fromEntries(STAGES.map(([k]) => [k, 1]));
 
 const state = {
-  img: null, analysis: null, design: null, tplKey: 'standard', myTplId: null,
-  style: 'powder', color: '#5a3e2b', opacity: 0.8, thick: 1, soft: 0.45,
-  mirror: true, view: 'face', compare: false, split: 0.5,
-  showGuides: true, showHandles: true, drag: null, vp: null,
+  img: null, base: null, baseAuto: null, design: null, params: null, tplKey: 'standard', myTplId: null,
+  styleKey: 'combo', style: { ...STYLES.combo }, color: '#5a3e2b', opacity: 0.8, soft: 0.45,
+  mirror: true, lockL2: false, calibrate: false, fadeDrag: true,
+  mode: 'pro', layers: { ...MODE_LAYERS.pro }, labels: true, speed: 1,
+  view: 'face', compare: false, split: 0.5, hairAlpha: 1,
+  drag: null, lockedVp: null, vp: null, anim: null, recording: false,
+  constraintLog: [], calibLog: [],
+  recordId: null, refillMode: false, defects: {},
 };
 let landmarker = null;
+const setStatus = (t) => { $('#status').textContent = t; };
 
-// ---------- 模型加载 ----------
+// ---------- 模型 ----------
 async function initModel() {
   const fileset = await FilesetResolver.forVisionTasks(new URL('../vendor/wasm', import.meta.url).href);
   const opts = (delegate) => ({
@@ -34,13 +64,8 @@ async function initModel() {
   catch { landmarker = await FaceLandmarker.createFromOptions(fileset, opts('CPU')); }
 }
 
-function setStatus(t) { $('#status').textContent = t; }
-
-// ---------- 载入照片 ----------
 async function loadImage(src) {
-  const im = new Image();
-  im.src = src;
-  await im.decode();
+  const im = new Image(); im.src = src; await im.decode();
   const k = Math.min(1, MAX_SIDE / Math.max(im.naturalWidth, im.naturalHeight));
   const c = document.createElement('canvas');
   c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k);
@@ -48,402 +73,446 @@ async function loadImage(src) {
   return c;
 }
 
-async function openPhoto(src) {
+/** 打开照片：L1 自动识别 → L2 按模板生成。opts.restore = 档案版本（同一张照片精确还原） */
+async function openPhoto(src, opts = {}) {
+  stopAnim();
   setStatus('识别中…');
   const img = await loadImage(src);
   const res = landmarker.detect(img);
-  if (!res.faceLandmarks || !res.faceLandmarks.length) {
-    setStatus('未检测到人脸，请换一张正脸、光线均匀、眉毛无遮挡的照片');
-    return false;
-  }
+  if (!res.faceLandmarks?.length) { setStatus('未检测到人脸：请换一张正脸、光线均匀、眉毛无遮挡的照片'); return false; }
   const pts = res.faceLandmarks[0].map((p) => ({ x: p.x * img.width, y: p.y * img.height }));
   state.img = img;
-  state.analysis = analyzeFace(pts);
-  state.myTplId = null;
-  applyTemplate(state.tplKey);
-  setStatus('识别完成：可拖动控制点微调');
+  state.baseAuto = detectBase(pts);
+  state.base = cloneBase(state.baseAuto);
+  state.constraintLog = []; state.calibLog = [];
+  if (opts.restore) restoreVersion(opts.restore, opts.sameImage !== false);
+  else applyTemplate(state.tplKey || 'standard');
+  setStatus('识别完成：可拖动四点调整');
   return true;
 }
 
-// ---------- 设计 ----------
+// ---------- L2 设计 ----------
 function applyTemplate(key) {
   state.tplKey = key; state.myTplId = null;
   const tpl = TEMPLATES[key];
   state.design = {};
-  for (const s of SIDES) state.design[s] = designFromTemplate(state.analysis, s, tpl, 1);
+  for (const s of SIDES) { const r = autoDesign(state.base, s, tpl); state.design[s] = r.d; state.params = r.params; }
   if (state.mirror) symmetrize('imgLeft');
-  refreshChips(); render(); updateMeasure();
-}
-
-/** 以 from 侧为准，镜像到另一侧（保持两侧眉头到中线距离一致） */
-function symmetrize(from) {
-  const F = state.analysis.F;
-  const to = from === 'imgLeft' ? 'imgRight' : 'imgLeft';
-  const a = state.design[from], b = state.design[to];
-  b.head = F.mirror(a.head); b.peak = F.mirror(a.peak); b.tail = F.mirror(a.tail);
-  b.T0 = a.T0; b.profile = [...a.profile]; b.sharp = a.sharp;
-}
-
-function loadMyTemplates() { try { return JSON.parse(localStorage.getItem(MY_TPL_KEY)) || []; } catch { return []; } }
-function saveMyTemplates(list) { localStorage.setItem(MY_TPL_KEY, JSON.stringify(list)); }
-
-function saveCurrentAsTemplate() {
-  if (!state.design) return;
-  const name = prompt('模板名称（例如：客户A-野生眉）', `我的模板 ${loadMyTemplates().length + 1}`);
-  if (!name) return;
-  const F = state.analysis.F;
-  const toN = (p) => { const l = F.toLocal(p); return { u: l.u / F.scale, v: l.v / F.scale }; };
-  const sides = {};
-  for (const s of SIDES) {
-    const d = state.design[s];
-    sides[s] = { head: toN(d.head), peak: toN(d.peak), tail: toN(d.tail), T0: d.T0 / F.scale, profile: d.profile, sharp: d.sharp };
-  }
-  const list = loadMyTemplates();
-  list.push({ id: Date.now(), name, sides, style: state.style, color: state.color, opacity: state.opacity, soft: state.soft });
-  saveMyTemplates(list);
-  refreshChips();
-}
-
-function applyMyTemplate(t) {
-  const F = state.analysis.F;
-  const fromN = (l) => F.toImage({ u: l.u * F.scale, v: l.v * F.scale });
-  state.design = {};
-  for (const s of SIDES) {
-    const d = t.sides[s];
-    state.design[s] = { head: fromN(d.head), peak: fromN(d.peak), tail: fromN(d.tail), T0: d.T0 * F.scale, profile: [...d.profile], sharp: d.sharp };
-  }
-  Object.assign(state, { style: t.style, color: t.color, opacity: t.opacity, soft: t.soft, myTplId: t.id, tplKey: null });
-  state.thick = 1;
   syncControls(); refreshChips(); render(); updateMeasure();
 }
 
-// ---------- 渲染 ----------
-function hexToRgba(hex, a) {
-  const n = parseInt(hex.slice(1), 16);
-  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+function constrainAll(sides = SIDES) {
+  const F = frameFrom(state.base), logs = [];
+  for (const s of sides) for (const c of constrain(state.base, F, s, state.design[s], state.params)) logs.push([s, c]);
+  return logs;
 }
-function mulberry32(seed) {
-  return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+function symmetrize(from) {
+  const F = frameFrom(state.base);
+  const to = from === 'imgLeft' ? 'imgRight' : 'imgLeft';
+  for (const k of ['H', 'D', 'S', 'T']) state.design[to][k] = F.mirror(state.design[from][k]);
+  return constrainAll([to]);
 }
-function geomOf(side) {
-  const d = state.design[side];
-  return browGeometry({ ...d, T0: d.T0 * state.thick }, state.analysis.F.ey);
-}
-function pathOf(points) {
-  const p = new Path2D();
-  points.forEach((q, i) => (i ? p.lineTo(q.x, q.y) : p.moveTo(q.x, q.y)));
-  p.closePath();
-  return p;
-}
-
-function computeViewport(view) {
-  const W = state.img.width, H = state.img.height;
-  if (view === 'portrait') {
-    // 导出用：以眼睛为中心裁出头部，避免全身照里眉毛太小
-    const F = state.analysis.F;
-    const w = F.scale * 3.2, h = w * 1.25;
-    let x = F.origin.x - w / 2, y = F.origin.y - h * 0.42;
-    x = Math.max(0, Math.min(W - w, x)); y = Math.max(0, Math.min(H - h, y));
-    return { x: Math.max(0, x), y: Math.max(0, y), w: Math.min(W, w), h: Math.min(H, h) };
-  }
-  if (view !== 'brow') return { x: 0, y: 0, w: W, h: H };
-  const pts = [];
-  for (const s of SIDES) { pts.push(...geomOf(s).outline); pts.push(state.analysis.sides[s].eyeOuter, state.analysis.sides[s].alar); }
-  let x0 = Math.min(...pts.map((p) => p.x)), x1 = Math.max(...pts.map((p) => p.x));
-  let y0 = Math.min(...pts.map((p) => p.y)), y1 = Math.max(...pts.map((p) => p.y));
-  const pad = (x1 - x0) * 0.12;
-  x0 -= pad; x1 += pad; y0 -= pad * 1.5; y1 += pad * 0.5;
-  return { x: Math.max(0, x0), y: Math.max(0, y0), w: Math.min(W, x1) - Math.max(0, x0), h: Math.min(H, y1) - Math.max(0, y0) };
-}
-
-/** 把设计好的眉毛画到 c 上（c 已设好变换） */
-function drawBrows(c, k) {
+/** 眉尾对齐尾向线：两侧眉尾各自滑到本侧"鼻翼外缘—外眼角延长线"上，高度不变（文档：左右各自对应） */
+function snapTails() {
+  const F = frameFrom(state.base);
   for (const s of SIDES) {
-    const d = state.design[s];
-    const g = geomOf(s);
-    const path = pathOf(g.outline);
-    const T = d.T0 * state.thick;
-    const powderAlpha = state.style === 'hair' ? 0.22 : state.style === 'combo' ? 0.6 : 1;
-    // 雾眉：眉头淡、眉身实、眉尾略淡
-    const grad = c.createLinearGradient(d.head.x, d.head.y, d.tail.x, d.tail.y);
-    grad.addColorStop(0, hexToRgba(state.color, 0.12 * powderAlpha));
-    grad.addColorStop(0.2, hexToRgba(state.color, 0.7 * powderAlpha));
-    grad.addColorStop(0.4, hexToRgba(state.color, 1 * powderAlpha));
-    grad.addColorStop(0.85, hexToRgba(state.color, 0.95 * powderAlpha));
-    grad.addColorStop(1, hexToRgba(state.color, 0.6 * powderAlpha));
-    c.fillStyle = grad;
-    c.fill(path);
-    if (state.style !== 'powder') {
-      // 线条眉：按毛流方向生成发丝
-      c.save(); c.clip(path);
-      const rnd = mulberry32(s === 'imgLeft' ? 7 : 13);
-      const n = Math.round((g.length / T) * 70);
-      c.lineCap = 'round';
-      c.strokeStyle = hexToRgba(state.color, 0.9);
-      for (let i = 0; i < n; i++) {
-        const idx = Math.floor(rnd() * g.spine.length);
-        const sp = g.spine[idx];
-        const r = (rnd() - 0.5) * 0.95;
-        const base = { x: sp.p.x + sp.n.x * sp.t * r, y: sp.p.y + sp.n.y * sp.t * r };
-        const along = Math.min(1, Math.max(0, (sp.u - 0.05) / 0.3));
-        const tilt = r > 0 ? -0.25 : 0.35; // 上半部向下压、下半部向上扬，形成交错毛流
-        let dx = sp.n.x * (1 - along) + sp.tan.x * along + sp.n.x * tilt * along;
-        let dy = sp.n.y * (1 - along) + sp.tan.y * along + sp.n.y * tilt * along;
-        const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
-        const L = T * (0.45 + 0.35 * rnd()) * (1 - 0.4 * sp.u);
-        c.lineWidth = Math.max(0.6, T * 0.035);
-        c.beginPath();
-        c.moveTo(base.x - dx * L * 0.3, base.y - dy * L * 0.3);
-        c.quadraticCurveTo(base.x + dx * L * 0.3, base.y + dy * L * 0.3 + 0, base.x + dx * L * 0.7, base.y + dy * L * 0.7);
-        c.stroke();
-      }
-      c.restore();
-    }
+    const b = state.base.sides[s];
+    const T = F.toW(s, state.design[s].T), a = F.toW(s, b.alar), o = F.toW(s, b.outer);
+    if (Math.abs(o.v - a.v) < 1e-6) continue;
+    const t = (T.v - a.v) / (o.v - a.v);
+    state.design[s].T = F.fromW(s, { w: a.w + (o.w - a.w) * t, v: T.v });
   }
+  pushConstraintLogs(constrainAll());
+  render(); updateMeasure();
+}
+function pushConstraintLogs(logs) {
+  const seen = new Set();
+  for (const [s, c] of logs) {
+    const key = s + c; if (seen.has(key)) continue; seen.add(key);
+    state.constraintLog.unshift({ time: new Date().toISOString(), side: s, code: c });
+  }
+  state.constraintLog = state.constraintLog.slice(0, 30);
+  renderLogs();
 }
 
-function drawGuides(c, unit) {
-  c.save();
-  c.lineWidth = 1.2 * unit;
-  c.setLineDash([6 * unit, 4 * unit]);
-  for (const s of SIDES) {
-    const a = state.analysis.sides[s];
-    const d = state.design[s];
-    const ext = (A, B, t) => ({ x: A.x + (B.x - A.x) * t, y: A.y + (B.y - A.y) * t });
-    // 眉头竖线：沿面部竖直方向，从鼻翼高度画到眉头上方
-    const F0 = state.analysis.F;
-    const hl = F0.toLocal(d.head), al = F0.toLocal(a.alar);
-    const b0 = F0.toImage({ u: hl.u, v: al.v }), b1 = F0.toImage({ u: hl.u, v: hl.v + (hl.v - al.v) * 0.15 });
-    c.strokeStyle = 'rgba(80,200,255,.9)';
-    c.beginPath(); c.moveTo(b0.x, b0.y); c.lineTo(b1.x, b1.y); c.stroke();
-    const lines = [
-      ['rgba(255,210,80,.9)', a.alar, ext(a.alar, a.irisOuter, 1.0), d.peak],
-      ['rgba(255,120,160,.9)', a.alar, ext(a.alar, a.eyeOuter, 1.0), d.tail],
-    ];
-    for (const [col, ...pts] of lines) {
-      c.strokeStyle = col; c.beginPath();
-      // 沿射线延长到眉的高度
-      const A = pts[0], B = pts[1];
-      const target = pts[pts.length - 1];
-      const dirx = B.x - A.x, diry = B.y - A.y, L = Math.hypot(dirx, diry) || 1;
-      const t = ((target.x - A.x) * dirx + (target.y - A.y) * diry) / (L * L);
-      c.moveTo(A.x, A.y); c.lineTo(A.x + dirx * t * 1.15, A.y + diry * t * 1.15);
-      c.stroke();
-    }
-  }
-  // 面部中线
-  const F = state.analysis.F;
-  c.strokeStyle = 'rgba(255,255,255,.5)';
-  c.beginPath();
-  c.moveTo(F.origin.x - F.ey.x * F.scale * 0.6, F.origin.y - F.ey.y * F.scale * 0.6);
-  c.lineTo(F.origin.x + F.ey.x * F.scale * 0.5, F.origin.y + F.ey.y * F.scale * 0.5);
-  c.stroke();
-  c.restore();
-}
+function currentStyle() { return state.style; }
 
-function drawHandles(c, unit) {
-  const colors = { head: '#50c8ff', peak: '#ffd250', tail: '#ff78a0' };
-  for (const s of SIDES) {
-    const d = state.design[s];
-    c.lineWidth = 1 * unit; c.strokeStyle = 'rgba(255,255,255,.8)';
-    c.stroke(pathOf(geomOf(s).outline));
-    for (const k of ['head', 'peak', 'tail']) {
-      c.beginPath(); c.arc(d[k].x, d[k].y, 6 * unit, 0, Math.PI * 2);
-      c.fillStyle = colors[k]; c.fill();
-      c.lineWidth = 2 * unit; c.strokeStyle = '#fff'; c.stroke();
-    }
-  }
-}
-
-/** 渲染到任意画布。opts: {target, view, guides, handles, compare} */
-function renderTo(target, opts) {
-  const vp = opts.fixed || computeViewport(opts.view);
-  const k = Math.min(3, Math.max(1, (opts.view === 'face' ? 1000 : 1400) / vp.w), MAX_SIDE * 2 / vp.w);
-  const W = Math.round(vp.w * k), H = Math.round(vp.h * k);
-  target.width = W; target.height = H;
-  layer.width = blurLayer.width = W; layer.height = blurLayer.height = H;
-  const c = target.getContext('2d');
-  const m = [k, 0, 0, k, -vp.x * k, -vp.y * k];
-  c.setTransform(...m);
-  c.drawImage(state.img, 0, 0);
-
-  const lc = layer.getContext('2d');
-  lc.setTransform(1, 0, 0, 1, 0, 0); lc.clearRect(0, 0, W, H);
-  lc.setTransform(...m);
-  drawBrows(lc, k);
-  const bc = blurLayer.getContext('2d');
-  bc.setTransform(1, 0, 0, 1, 0, 0); bc.clearRect(0, 0, W, H);
-  const T = state.design.imgLeft.T0 * state.thick;
-  const blurPx = (state.style === 'hair' ? 0.03 : 0.04 + 0.16 * state.soft) * T * k;
-  blurInto(bc, layer, blurPx, W);
-
-  c.setTransform(1, 0, 0, 1, 0, 0);
-  c.save();
-  const splitX = (state.split * vp.w) * k;
-  if (opts.compare) { c.beginPath(); c.rect(splitX, 0, W - splitX, H); c.clip(); }
-  c.globalCompositeOperation = 'multiply';
-  c.globalAlpha = state.opacity;
-  c.drawImage(blurLayer, 0, 0);
-  c.globalCompositeOperation = 'source-over';
-  c.globalAlpha = state.opacity * 0.25; // 深肤色上也能看出颜色
-  c.drawImage(blurLayer, 0, 0);
-  c.restore();
-
-  const unit = opts.unit / k;
-  c.setTransform(...m);
-  if (opts.guides) drawGuides(c, unit);
-  if (opts.handles) drawHandles(c, unit);
-  c.setTransform(1, 0, 0, 1, 0, 0);
-  if (opts.compare) {
-    c.fillStyle = '#fff'; c.fillRect(splitX - 1.5 * opts.unit, 0, 3 * opts.unit, H);
-    c.font = `${14 * opts.unit}px sans-serif`; c.fillStyle = 'rgba(0,0,0,.55)';
-    c.fillRect(splitX - 64 * opts.unit, 8 * opts.unit, 128 * opts.unit, 24 * opts.unit);
-    c.fillStyle = '#fff'; c.textAlign = 'center';
-    c.fillText('原眉 ◀ ▶ 设计', splitX, 25 * opts.unit);
-  }
-  return { vp, k };
-}
-
-// iOS 17 及更早的 Safari 不支持 ctx.filter（设置了也不生效），用像素实测判断
+// ---------- 画布工具 ----------
 const CANVAS_FILTER_OK = (() => {
-  if (new URLSearchParams(location.search).has('nofilter')) return false; // 测试兼容路径用
+  if (new URLSearchParams(location.search).has('nofilter')) return false;
   try {
     const t = document.createElement('canvas'); t.width = t.height = 20;
-    const c = t.getContext('2d');
-    c.filter = 'blur(3px)';
-    c.fillRect(8, 8, 4, 4);
-    return c.getImageData(4, 10, 1, 1).data[3] > 0; // 方块外有颜色 = 模糊生效
+    const c = t.getContext('2d'); c.filter = 'blur(3px)'; c.fillRect(8, 8, 4, 4);
+    return c.getImageData(4, 10, 1, 1).data[3] > 0;
   } catch { return false; }
 })();
-
-/** 把 src 模糊后画到 dst。不支持 filter 时用阴影模糊：把图画到画布外，只让阴影落回画布 */
 function blurInto(dst, src, px, W) {
   if (px < 0.3) { dst.drawImage(src, 0, 0); return; }
-  if (CANVAS_FILTER_OK) {
-    dst.filter = `blur(${px.toFixed(2)}px)`;
-    dst.drawImage(src, 0, 0);
-    dst.filter = 'none';
+  if (CANVAS_FILTER_OK) { dst.filter = `blur(${px.toFixed(2)}px)`; dst.drawImage(src, 0, 0); dst.filter = 'none'; return; }
+  const off = W + 50;
+  dst.save(); dst.shadowColor = state.color; dst.shadowBlur = px * 2; dst.shadowOffsetX = off;
+  dst.drawImage(src, -off, 0); dst.restore();
+}
+function ensureSize(c, W, H) { if (c.width !== W) c.width = W; if (c.height !== H) c.height = H; }
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const easeIO = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+const easeBack = (t) => { const c1 = 1.70158, c3 = c1 + 1; return t <= 0 ? 0 : 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+
+function partialLine(c, pts, frac) {
+  if (frac <= 0 || pts.length < 2) return;
+  let total = 0; const segs = [];
+  for (let i = 1; i < pts.length; i++) { const d = dist(pts[i - 1], pts[i]); segs.push(d); total += d; }
+  let left = total * clamp01(frac);
+  c.beginPath(); c.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length && left > 0; i++) {
+    const d = segs[i - 1];
+    if (d <= left) { c.lineTo(pts[i].x, pts[i].y); left -= d; }
+    else { const p = lerpP(pts[i - 1], pts[i], left / d); c.lineTo(p.x, p.y); left = 0; }
+  }
+  c.stroke();
+}
+function haloLine(c, pts, frac, color, w, u, dash) {
+  c.save();
+  if (dash) c.setLineDash(dash.map((x) => x * u));
+  c.lineCap = 'round'; c.lineJoin = 'round';
+  c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = w + 1.6 * u; partialLine(c, pts, frac);
+  c.strokeStyle = color; c.lineWidth = w; partialLine(c, pts, frac);
+  c.restore();
+}
+function dotAt(c, p, r, fill, u, opts = {}) {
+  if (r <= 0) return;
+  c.beginPath(); c.arc(p.x, p.y, r, 0, Math.PI * 2);
+  if (opts.hollow) { c.lineWidth = 2.4 * u; c.strokeStyle = '#fff'; c.stroke(); c.lineWidth = 1.6 * u; c.strokeStyle = fill; c.stroke(); }
+  else { c.fillStyle = fill; c.fill(); c.lineWidth = 1.5 * u; c.strokeStyle = '#fff'; c.stroke(); }
+}
+function label(c, p, text, color, u, dx = 8, dy = -8) {
+  c.save();
+  c.font = `${12 * u}px -apple-system, "PingFang SC", sans-serif`;
+  c.lineWidth = 3 * u; c.strokeStyle = 'rgba(255,255,255,.85)'; c.lineJoin = 'round';
+  c.strokeText(text, p.x + dx * u, p.y + dy * u);
+  c.fillStyle = color; c.fillText(text, p.x + dx * u, p.y + dy * u);
+  c.restore();
+}
+
+const COL = { gray: '#7c7c7c', line: 'rgba(40,36,34,.8)', lower: '#16a34a', upper: '#0d9488', D: '#1e3a8a', spine: '#dc2626', peakAxis: '#38bdf8' };
+
+/** 几何叠加层（图像坐标） */
+function drawOverlay(c, G, F, o, u) {
+  const base = state.base, P = o.prog, L = o.layers, lab = o.labels;
+  const ext = (A, B, t) => add(A, mul(sub(B, A), t));
+  // 9. 比例线
+  if (L.lines && P.s9 > 0) {
+    const p = P.s9, w = 1.1 * u;
+    const lipV = F.toLocal(base.lip).v;
+    haloLine(c, [F.toImage({ u: 0, v: lipV - F.scale * 0.05 }), add(base.O, mul(F.ey, F.scale * 0.95))], p, COL.line, w, u);
+    haloLine(c, [add(base.O, mul(F.ex, -F.scale * 0.72)), add(base.O, mul(F.ex, F.scale * 0.72))], p, COL.line, w, u);
+    for (const s of SIDES) {
+      const b = base.sides[s], g = G[s];
+      haloLine(c, [base.lip, ext(base.lip, g.T, 1.12)], p, COL.line, w, u); // V 形对称三角
+      const td = sub(b.outer, b.alar), t = dot(sub(g.T, b.alar), td) / dot(td, td) * 1.12;
+      haloLine(c, [b.alar, ext(b.alar, b.outer, t)], p, COL.line, w, u, [5, 4]); // 尾向线
+      haloLine(c, [b.inner, b.outer], p, COL.line, w, u); // 眼轴
+    }
+    if (lab && p >= 1) { label(c, add(base.O, mul(F.ey, F.scale * 0.9)), '中轴', COL.line, u); }
+  }
+  // 8. 基准锚点
+  if (L.anchors && P.s8 > 0) {
+    const pop = (i) => easeBack(clamp01(P.s8 * 1.6 - i * 0.08));
+    dotAt(c, base.O, 4.5 * u * pop(0), COL.gray, u);
+    dotAt(c, base.lip, 4.5 * u * pop(1), COL.gray, u);
+    let i = 2;
+    for (const s of SIDES) {
+      const b = base.sides[s];
+      for (const p of [b.inner, b.outer, b.alar]) dotAt(c, p, 3.8 * u * pop(i++), COL.gray, u);
+      dotAt(c, b.C, 3.8 * u * pop(i++), COL.gray, u, { hollow: true });
+    }
+    if (lab && P.s8 >= 1) {
+      label(c, base.O, 'O 原点', COL.gray, u, 6, 14);
+      label(c, base.lip, '-1 唇点', COL.gray, u, 8, 4);
+      const b = base.sides.imgLeft;
+      label(c, b.inner, '内角', COL.gray, u, 2, 14); label(c, b.outer, '外角', COL.gray, u, -30, 14);
+      label(c, b.alar, '鼻翼', COL.gray, u, -34, 4); label(c, b.C, 'C 眉心', COL.gray, u, -18, 16);
+    }
+  }
+  for (const s of SIDES) {
+    const g = G[s];
+    // 10. 绿色下缘
+    if (L.lower && P.s10 > 0) {
+      haloLine(c, g.lower, P.s10, COL.lower, 2 * u, u);
+      dotAt(c, g.H, 4.5 * u * easeBack(clamp01(P.s10 * 3)), COL.lower, u);
+      if (P.s10 >= 1) dotAt(c, g.T, 4.5 * u, COL.lower, u, { hollow: true });
+    }
+    // 11. 眉峰与上轮廓
+    if (L.upper && P.s11 > 0) {
+      dotAt(c, g.D, 4.5 * u * easeBack(clamp01(P.s11 * 2.5)), COL.D, u);
+      haloLine(c, g.upper, P.s11, COL.upper, 1.6 * u, u);
+    }
+    // 12. 眉脊（高潮：脉冲光晕）
+    if (L.spine && P.s12 > 0) {
+      const pulse = P.s12 < 1 ? 1 + 0.6 * Math.sin(P.s12 * Math.PI) : 1;
+      c.save(); c.globalAlpha = 0.25; haloLine(c, g.spine, P.s12, COL.spine, Math.max(4 * u, g.spineWidth * 0.8) * pulse, u); c.restore();
+      haloLine(c, g.spine, P.s12, COL.spine, Math.max(2.6 * u, g.spineWidth * 0.3), u);
+      dotAt(c, g.S, 4.5 * u * easeBack(clamp01(P.s12 * 2.5)), COL.spine, u);
+    }
+    // 13. 两轴
+    if (L.axes && P.s13 > 0) {
+      if (g.peakAxis) { haloLine(c, [g.T, g.peakAxis.pt], P.s13, COL.peakAxis, 1.3 * u, u); if (P.s13 >= 1) dotAt(c, g.peakAxis.pt, 4 * u, COL.peakAxis, u); }
+      if (g.spineAxis) { haloLine(c, [g.T, g.spineAxis.pt], P.s13, COL.spine, 1.3 * u, u, [6, 4]); if (P.s13 >= 1) dotAt(c, g.spineAxis.pt, 4 * u, COL.spine, u, { hollow: true }); }
+    }
+  }
+  if (lab) {
+    const g = G.imgLeft;
+    if (L.lower && P.s10 >= 1) { label(c, g.H, 'A 眉头', COL.lower, u, 6, 16); label(c, g.T, 'B 眉尾', COL.lower, u, -46, 16); }
+    if (L.upper && P.s11 >= 1) label(c, g.D, 'D 眉峰', COL.D, u, -18, -10);
+    if (L.spine && P.s12 >= 1) label(c, g.S, '脊点', COL.spine, u, 8, 4);
+    if (L.axes && P.s13 >= 1) {
+      if (g.peakAxis) label(c, g.peakAxis.pt, '2 峰轴', '#0284c7', u, 8, -6);
+      if (g.spineAxis) label(c, g.spineAxis.pt, '1 脊轴', COL.spine, u, 8, 14);
+    }
+  }
+}
+
+const HANDLE_STYLE = { H: [COL.lower, false], T: [COL.lower, true], D: [COL.D, false], S: [COL.spine, false] };
+function drawHandles(c, G, u, alpha = 1) {
+  c.save(); c.globalAlpha = alpha;
+  for (const s of SIDES) for (const k of ['H', 'D', 'S', 'T']) {
+    const [col, hollow] = HANDLE_STYLE[k];
+    const p = G[s][k];
+    if (hollow) { dotAt(c, p, 8 * u, col, u, { hollow: true }); c.lineWidth = 3 * u; c.strokeStyle = col; c.beginPath(); c.arc(p.x, p.y, 8 * u, 0, Math.PI * 2); c.stroke(); }
+    else dotAt(c, p, 7.5 * u, col, u);
+  }
+  c.restore();
+}
+function calibPoints() {
+  const b = state.base, out = [['O', null, b.O], ['lip', null, b.lip]];
+  for (const s of SIDES) for (const k of ['inner', 'outer', 'alar', 'C']) out.push([k, s, b.sides[s][k]]);
+  return out;
+}
+function drawCalib(c, u) {
+  for (const [, , p] of calibPoints()) {
+    c.beginPath(); c.arc(p.x, p.y, 9 * u, 0, Math.PI * 2);
+    c.lineWidth = 1.5 * u; c.strokeStyle = '#fff'; c.setLineDash([3 * u, 3 * u]); c.stroke(); c.setLineDash([]);
+    dotAt(c, p, 4.5 * u, '#555', u);
+  }
+}
+
+/** 渲染一帧。o: { vp, k, prog, layers, labels, handles, handlesAlpha, calib, compare, split, hairAlpha, unit, caption, watermark } */
+function renderScene(target, o) {
+  const { vp, k } = o;
+  const W = Math.round(vp.w * k), H = Math.round(vp.h * k);
+  ensureSize(target, W, H);
+  for (const x of [layerC, blurC, hairC]) ensureSize(x, W, H);
+  const c = target.getContext('2d');
+  const m = [k, 0, 0, k, -vp.x * k, -vp.y * k];
+  c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, W, H);
+  c.setTransform(...m); c.drawImage(state.img, 0, 0);
+  const F = frameFrom(state.base);
+  const G = {}; for (const s of SIDES) G[s] = buildBrow(state.base, F, s, state.design[s], state.params);
+
+  const l3 = o.layers.l3 ? o.prog.s14 : 0;
+  if (l3 > 0) {
+    const st = currentStyle();
+    const lc = layerC.getContext('2d'), hc = hairC.getContext('2d'), bc = blurC.getContext('2d');
+    for (const x of [lc, hc, bc]) { x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, W, H); }
+    lc.setTransform(...m); hc.setTransform(...m);
+    for (const s of SIDES) { drawPowder(lc, G[s], st, state.color); drawHair(hc, G[s], st, state.color, s === 'imgLeft' ? 7 : 13); }
+    blurInto(bc, layerC, (0.05 + 0.2 * state.soft) * G.imgLeft.th * k, W);
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.save();
+    if (o.compare) { const sx = o.split * W; c.beginPath(); c.rect(sx, 0, W - sx, H); c.clip(); }
+    const a = state.opacity * l3;
+    c.globalCompositeOperation = 'multiply';
+    c.globalAlpha = a; c.drawImage(blurC, 0, 0);
+    c.globalAlpha = a * o.hairAlpha; c.drawImage(hairC, 0, 0);
+    c.globalCompositeOperation = 'source-over';
+    c.globalAlpha = a * 0.25; c.drawImage(blurC, 0, 0);
+    c.globalAlpha = a * 0.3 * o.hairAlpha; c.drawImage(hairC, 0, 0);
+    c.restore();
+  }
+  const u = o.unit / k;
+  c.setTransform(...m);
+  drawOverlay(c, G, F, o, u);
+  if (o.handles && o.layers.handles) drawHandles(c, G, u, o.handlesAlpha ?? 1);
+  if (o.calib) drawCalib(c, u);
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  const U = o.unit;
+  if (o.compare) {
+    const sx = o.split * W;
+    c.fillStyle = '#fff'; c.fillRect(sx - 1.5 * U, 0, 3 * U, H);
+    c.font = `${14 * U}px sans-serif`; c.textAlign = 'center';
+    c.fillStyle = 'rgba(0,0,0,.55)'; c.fillRect(sx - 66 * U, 8 * U, 132 * U, 24 * U);
+    c.fillStyle = '#fff'; c.fillText('原眉 ◀ ▶ 设计', sx, 25 * U);
+    c.textAlign = 'start';
+  }
+  if (o.caption) {
+    c.font = `bold ${14 * U}px -apple-system, "PingFang SC", sans-serif`;
+    const tw = c.measureText(o.caption).width;
+    c.fillStyle = 'rgba(58,46,40,.82)'; c.fillRect(10 * U, 10 * U, tw + 20 * U, 28 * U);
+    c.fillStyle = '#fff'; c.fillText(o.caption, 20 * U, 29 * U);
+  }
+  if (o.watermark) {
+    c.font = `${13 * U}px -apple-system, "PingFang SC", sans-serif`; c.textAlign = 'right';
+    c.lineWidth = 3 * U; c.strokeStyle = 'rgba(0,0,0,.35)'; c.strokeText(o.watermark, W - 12 * U, H - 12 * U);
+    c.fillStyle = 'rgba(255,255,255,.92)'; c.fillText(o.watermark, W - 12 * U, H - 12 * U);
+    c.textAlign = 'start';
+  }
+  return { vp, k, G, F };
+}
+
+// ---------- 视野 ----------
+function fitBox(pts, padX, padTop, padBottom, aspect) {
+  const W = state.img.width, H = state.img.height;
+  let x0 = Math.min(...pts.map((p) => p.x)), x1 = Math.max(...pts.map((p) => p.x));
+  let y0 = Math.min(...pts.map((p) => p.y)), y1 = Math.max(...pts.map((p) => p.y));
+  const w0 = x1 - x0;
+  x0 -= w0 * padX; x1 += w0 * padX; y0 -= w0 * padTop; y1 += w0 * padBottom;
+  let w = x1 - x0, h = y1 - y0;
+  if (aspect) { if (w / h > aspect) { const nh = w / aspect; y0 -= (nh - h) / 2; h = nh; } else { const nw = h * aspect; x0 -= (nw - w) / 2; w = nw; } }
+  w = Math.min(w, W); h = Math.min(h, H);
+  x0 = Math.max(0, Math.min(W - w, x0)); y0 = Math.max(0, Math.min(H - h, y0));
+  return { x: x0, y: y0, w, h };
+}
+function computeViewport(view) {
+  const F = frameFrom(state.base), b = state.base;
+  const G = SIDES.map((s) => buildBrow(b, F, s, state.design[s], state.params));
+  if (view === 'brow') {
+    const pts = [];
+    for (const g of G) pts.push(...g.outline);
+    for (const s of SIDES) pts.push(b.sides[s].outer, b.sides[s].inner, b.sides[s].iris.c);
+    return fitBox(pts, 0.1, 0.18, 0.12, null);
+  }
+  const top = add(b.O, mul(F.ey, F.scale * 0.85));
+  const pts = [b.lip, top, ...G.map((g) => g.T), ...SIDES.map((s) => b.sides[s].alar)];
+  return fitBox(pts, 0.12, 0.05, 0.12, 3 / 4);
+}
+function displayUnit() { const r = cv.getBoundingClientRect(); return r.width ? cv.width / r.width : 1; }
+
+let rafPending = false;
+function render() {
+  if (!state.design || state.recording) return;
+  if (state.anim) return; // 动画循环自己负责绘制
+  const vp = state.lockedVp || computeViewport(state.view);
+  const k = Math.min(3, Math.max(0.5, 1200 / vp.w));
+  state.vp = renderScene(cv, {
+    vp, k, prog: FULL, layers: state.layers, labels: state.labels && state.mode === 'pro',
+    handles: !state.lockL2, calib: state.calibrate && state.mode === 'pro',
+    compare: state.compare, split: state.split, hairAlpha: state.hairAlpha, unit: displayUnit(),
+  });
+  const u = displayUnit();
+  if (Math.abs(u - (state._lastUnit || 0)) > 0.01) { state._lastUnit = u; requestAnimationFrame(render); }
+}
+function scheduleRender() { if (rafPending) return; rafPending = true; requestAnimationFrame(() => { rafPending = false; render(); }); }
+
+function fadeHairTo(target, ms = 300) {
+  const from = state.hairAlpha, t0 = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - t0) / ms);
+    state.hairAlpha = from + (target - from) * t; render();
+    if (t < 1 && !state.drag) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// ---------- L4 展开动画 ----------
+function progAt(t) {
+  const p = {}; let caption = '';
+  STAGES.forEach(([k, s, d, cap], i) => { p[k] = easeIO(clamp01((t - s) / d)); if (t >= s) caption = `${i + 8}. ${cap}`; });
+  return { p, caption };
+}
+function playAnim() {
+  if (!state.design) return;
+  stopAnim();
+  const vp = computeViewport(state.view), k = Math.min(3, Math.max(0.5, 1200 / vp.w));
+  state.anim = { t0: performance.now(), vp, k };
+  $('#play').textContent = '■ 停止';
+  const loop = (now) => {
+    if (!state.anim) return;
+    const t = ((now - state.anim.t0) / 1000) * state.speed;
+    const { p, caption } = progAt(t);
+    state.vp = renderScene(cv, {
+      vp, k, prog: p, layers: ALL_ON, labels: state.labels, handles: true, handlesAlpha: p.s15,
+      hairAlpha: 1, unit: displayUnit(), caption: state.labels ? caption : '',
+    });
+    if (t < ANIM_LEN) state.anim.raf = requestAnimationFrame(loop); else stopAnim();
+  };
+  state.anim.raf = requestAnimationFrame(loop);
+}
+function stopAnim() {
+  if (!state.anim) return;
+  cancelAnimationFrame(state.anim.raf); state.anim = null;
+  $('#play').textContent = '▶ 展开演示';
+  render();
+}
+
+// ---------- 录制短视频 ----------
+function pickMime() {
+  if (!window.MediaRecorder) return null;
+  for (const t of ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']) {
+    if (MediaRecorder.isTypeSupported(t)) return t;
+  }
+  return null;
+}
+async function recordVideo() {
+  if (!state.design || state.recording) return;
+  const mime = pickMime();
+  const rec = document.createElement('canvas'); rec.id = 'recCanvas';
+  if (!mime || !rec.captureStream) {
+    showModal({ tip: '这台设备的浏览器不支持直接录制视频。请打开手机自带"屏幕录制"，再点"展开演示"录屏。' });
     return;
   }
-  const off = W + 50;
-  dst.save();
-  dst.shadowColor = state.color; // 眉形只有一种颜色、靠透明度做渐变，所以阴影颜色可以直接用色料色
-  dst.shadowBlur = px * 2; // shadowBlur ≈ 2 × CSS blur 半径
-  dst.shadowOffsetX = off;
-  dst.drawImage(src, -off, 0);
-  dst.restore();
-}
-
-function displayUnit() {
-  const r = cv.getBoundingClientRect();
-  return r.width ? cv.width / r.width : 1;
-}
-
-function render() {
-  if (!state.design) return;
-  state.vp = renderTo(cv, {
-    view: state.view, guides: state.showGuides, handles: state.showHandles,
-    compare: state.compare, unit: displayUnit(),
-  });
-  // 尺寸变化后再画一次，保证控制点大小按屏幕像素
-  const u = displayUnit();
-  if (Math.abs(u - (state._lastUnit || 0)) > 0.01) { state._lastUnit = u; render(); }
-}
-
-// ---------- 测量 ----------
-function updateMeasure() {
-  if (!state.design) return;
-  const { F, mmPerPx } = state.analysis;
-  const mm = (px) => (px * mmPerPx).toFixed(1) + ' mm';
-  const g = {}; for (const s of SIDES) g[s] = geomOf(s);
-  const L = state.design.imgLeft, R = state.design.imgRight;
-  const vL = F.toLocal(L.peak).v, vR = F.toLocal(R.peak).v;
-  const peakDiff = Math.abs(vL - vR) * mmPerPx;
-  const rows = [
-    [SIDE_NAME.imgLeft + ' 长', mm(g.imgLeft.length)],
-    [SIDE_NAME.imgRight + ' 长', mm(g.imgRight.length)],
-    ['眉头间距', mm(dist(L.head, R.head))],
-    ['眉峰高低差', peakDiff.toFixed(1) + ' mm', peakDiff > 1.5],
-  ];
-  for (const s of SIDES) {
-    const d = state.design[s];
-    const drop = (F.toLocal(d.head).v - F.toLocal(d.tail).v) * mmPerPx;
-    rows.push([SIDE_NAME[s] + ' 眉峰位置', Math.round(g[s].sPeak * 100) + '%（建议 60–70%）', g[s].sPeak < 0.55 || g[s].sPeak > 0.75]);
-    rows.push([SIDE_NAME[s] + ' 眉尾', drop > 1 ? `低于眉头 ${drop.toFixed(1)} mm` : '不低于眉头', drop > 1]);
-  }
-  $('#measure').innerHTML = rows.map(([a, b, w]) => `<tr><td>${a}</td><td class="${w ? 'warn' : ''}">${b}</td></tr>`).join('');
-}
-
-// ---------- 交互 ----------
-function toImage(e) {
-  const r = cv.getBoundingClientRect();
-  const cx = (e.clientX - r.left) * (cv.width / r.width);
-  const cy = (e.clientY - r.top) * (cv.height / r.height);
-  const { vp, k } = state.vp;
-  return { x: vp.x + cx / k, y: vp.y + cy / k };
-}
-function pointInPoly(p, poly) {
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const a = poly[i], b = poly[j];
-    if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
-  }
-  return inside;
-}
-
-cv.addEventListener('pointerdown', (e) => {
-  if (!state.design) return;
-  const p = toImage(e);
-  const hit = (14 * displayUnit()) / state.vp.k;
-  const { vp } = state.vp;
-  if (state.compare && Math.abs(p.x - (vp.x + state.split * vp.w)) < hit) {
-    state.drag = { type: 'split' };
-  } else {
-    let best = null;
-    if (state.showHandles) {
-      for (const s of SIDES) for (const key of ['head', 'peak', 'tail']) {
-        const d0 = dist(p, state.design[s][key]);
-        if (d0 < hit && (!best || d0 < best.d)) best = { type: 'point', side: s, key, d: d0 };
+  stopAnim();
+  document.body.appendChild(rec);
+  const vp = computeViewport('face'); const k = 720 / vp.w; const U = 720 / 400;
+  const wm = ($('#watermark').value.trim() || '') + ' · 效果图仅供参考';
+  const frame = (o) => renderScene(rec, { vp, k, unit: U, hairAlpha: 1, watermark: wm, ...o });
+  frame({ prog: Object.fromEntries(STAGES.map(([k2]) => [k2, 0])), layers: ALL_ON, labels: true });
+  const stream = rec.captureStream(30);
+  const mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 5e6 });
+  const chunks = [];
+  mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise((res) => { mr.onstop = res; });
+  state.recording = true;
+  mr.start(250);
+  const T1 = ANIM_LEN / state.speed, T2 = 3.2, T3 = 1.6, total = T1 + T2 + T3;
+  const t0 = performance.now();
+  const ctx = cv.getContext('2d');
+  await new Promise((resolve) => {
+    const loop = (now) => {
+      const t = (now - t0) / 1000;
+      if (t < T1) {
+        const { p, caption } = progAt(t * state.speed);
+        frame({ prog: p, layers: ALL_ON, labels: true, handles: true, handlesAlpha: p.s15, caption });
+      } else if (t < T1 + T2) {
+        const x = (t - T1) / T2;
+        const split = x < 0.5 ? 1 - easeIO(x * 2) * 0.98 : 0.02 + easeIO((x - 0.5) * 2) * 0.48;
+        frame({ prog: FULL, layers: MODE_LAYERS.client, compare: true, split, caption: '前后对比' });
+      } else {
+        frame({ prog: FULL, layers: MODE_LAYERS.client, caption: $('#watermark').value.trim() || '眉型设计' });
       }
-    }
-    if (!best) for (const s of SIDES) if (pointInPoly(p, geomOf(s).outline)) best = { type: 'body', side: s, last: p };
-    state.drag = best;
-  }
-  if (state.drag) { cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing'; }
-});
-cv.addEventListener('pointermove', (e) => {
-  if (!state.drag) return;
-  const p = toImage(e);
-  const dr = state.drag;
-  if (dr.type === 'split') {
-    const { vp } = state.vp;
-    state.split = Math.min(0.98, Math.max(0.02, (p.x - vp.x) / vp.w));
-  } else if (dr.type === 'point') {
-    state.design[dr.side][dr.key] = p;
-    if (state.mirror) symmetrize(dr.side);
-  } else if (dr.type === 'body') {
-    const d = state.design[dr.side];
-    const dx = p.x - dr.last.x, dy = p.y - dr.last.y;
-    for (const key of ['head', 'peak', 'tail']) d[key] = { x: d[key].x + dx, y: d[key].y + dy };
-    dr.last = p;
-    if (state.mirror) symmetrize(dr.side);
-  }
-  // 眉部特写下拖动时锁定视野，避免画面跳动
-  if (state.view === 'brow') {
-    state.vp = renderTo(cv, { view: 'brow', fixed: state.vp.vp, guides: state.showGuides, handles: state.showHandles, compare: state.compare, unit: displayUnit() });
-  } else render();
-  updateMeasure();
-});
-const endDrag = () => { if (state.drag) { state.drag = null; cv.style.cursor = 'grab'; render(); } };
-cv.addEventListener('pointerup', endDrag);
-cv.addEventListener('pointercancel', endDrag);
-window.addEventListener('resize', () => render());
+      ensureSize(cv, rec.width, rec.height); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(rec, 0, 0);
+      setStatus(`录制中 ${Math.min(100, Math.round((t / total) * 100))}%`);
+      if (t < total) requestAnimationFrame(loop); else resolve();
+    };
+    requestAnimationFrame(loop);
+  });
+  mr.stop(); await done;
+  stream.getTracks().forEach((tr) => tr.stop());
+  rec.remove();
+  state.recording = false;
+  setStatus('录制完成');
+  render();
+  const blob = new Blob(chunks, { type: mime.split(';')[0] });
+  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+  window.__brow.lastVideo = { size: blob.size, type: blob.type };
+  showModal({ video: blob, name: `眉型展开_${Date.now()}.${ext}`, tip: ext === 'webm' ? '已生成 webm 视频。部分 App 不支持 webm，可先用剪映等工具转换。' : '视频已生成，可分享或保存。' });
+}
 
-// ---------- 导出：前后对比拼图 + 水印 ----------
-function exportImage() {
-  if (!state.design) return;
+// ---------- 导出图片 ----------
+function makeCompare() {
   const after = document.createElement('canvas');
-  const { vp, k } = renderTo(after, { view: 'portrait', guides: false, handles: false, compare: false, unit: 1 });
+  const vp = computeViewport('face');
+  const k = Math.min(2, 1000 / vp.w);
+  renderScene(after, { vp, k, prog: FULL, layers: MODE_LAYERS.client, handles: false, hairAlpha: 1, unit: 1 });
   const W = after.width, H = after.height;
   const out = document.createElement('canvas');
   const pad = Math.round(W * 0.02), bar = Math.round(W * 0.07);
@@ -455,123 +524,427 @@ function exportImage() {
   c.fillStyle = '#3a2e28'; c.textAlign = 'center';
   c.font = `bold ${Math.round(bar * 0.42)}px sans-serif`;
   c.fillText('设计前', pad + W / 2, H + pad + bar * 0.62);
-  const tplName = state.tplKey ? TEMPLATES[state.tplKey].name : (loadMyTemplates().find((t) => t.id === state.myTplId)?.name || '');
-  c.fillText(`设计后 · ${tplName}`, W * 1.5 + pad * 2, H + pad + bar * 0.62);
+  const name = state.tplKey ? TEMPLATES[state.tplKey].name : '我的模板';
+  c.fillText(`设计后 · ${name} · ${STYLES[state.styleKey]?.name || ''}`, W * 1.5 + pad * 2, H + pad + bar * 0.62);
   const wm = $('#watermark').value.trim();
   if (wm) {
     c.font = `${Math.round(bar * 0.32)}px sans-serif`; c.textAlign = 'right';
-    c.fillStyle = 'rgba(255,255,255,.85)';
-    c.fillText(wm + ' · 效果图仅供参考', out.width - pad * 2, H - pad);
+    c.fillStyle = 'rgba(255,255,255,.85)'; c.fillText(wm + ' · 效果图仅供参考', out.width - pad * 2, H - pad);
   }
-  showExport(out);
   return out;
 }
+function designImage() {
+  const c = document.createElement('canvas');
+  const vp = computeViewport('face');
+  renderScene(c, { vp, k: Math.min(2, 800 / vp.w), prog: FULL, layers: MODE_LAYERS.client, handles: false, hairAlpha: 1, unit: 1 });
+  return c;
+}
+const toBlob = (c, q = 0.88) => new Promise((res) => c.toBlob(res, 'image/jpeg', q));
 
-/** 导出结果弹窗：手机长按图片存相册，或用系统分享（iOS 分享菜单里有"存储图像"） */
-function showExport(canvas) {
-  const url = canvas.toDataURL('image/jpeg', 0.92);
-  const name = `眉形设计_${Date.now()}.jpg`;
-  $('#exportImg').src = url;
-  $('#exportModal').hidden = false;
-  $('#exportDownload').onclick = () => {
-    const a = document.createElement('a');
-    a.download = name; a.href = url; a.click();
-  };
-  const shareBtn = $('#exportShare');
-  shareBtn.hidden = true;
-  canvas.toBlob((blob) => {
+function showModal({ img, video, name, tip }) {
+  const m = $('#modal'), im = $('#modalImg'), vd = $('#modalVideo');
+  im.hidden = !img; vd.hidden = !video;
+  $('#modalTip').innerHTML = tip || '';
+  let blobP = null, url = null;
+  if (img) { url = img.toDataURL('image/jpeg', 0.92); im.src = url; blobP = toBlob(img, 0.92); }
+  if (video) { url = URL.createObjectURL(video); vd.src = url; blobP = Promise.resolve(video); }
+  $('#modalDownload').hidden = !url;
+  $('#modalDownload').onclick = () => { const a = document.createElement('a'); a.download = name; a.href = url; a.click(); };
+  const share = $('#modalShare'); share.hidden = true;
+  blobP?.then((blob) => {
     if (!blob) return;
-    const file = new File([blob], name, { type: 'image/jpeg' });
+    const file = new File([blob], name, { type: blob.type });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      shareBtn.hidden = false;
-      shareBtn.onclick = () => navigator.share({ files: [file], title: '眉形设计效果图' }).catch(() => {});
+      share.hidden = false;
+      share.onclick = () => navigator.share({ files: [file], title: '眉型设计' }).catch(() => {});
     }
-  }, 'image/jpeg', 0.92);
+  });
+  m.hidden = false;
 }
 
-// ---------- 控件 ----------
+// ---------- 交互 ----------
+function toImage(e) {
+  const r = cv.getBoundingClientRect();
+  const cx = (e.clientX - r.left) * (cv.width / r.width), cy = (e.clientY - r.top) * (cv.height / r.height);
+  const { vp, k } = state.vp;
+  return { x: vp.x + cx / k, y: vp.y + cy / k };
+}
+function pointInPoly(p, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+cv.addEventListener('pointerdown', (e) => {
+  if (state.recording) return;
+  if (state.anim) { stopAnim(); return; }
+  if (!state.design) return;
+  const p = toImage(e);
+  const hit = (16 * displayUnit()) / state.vp.k;
+  let best = null;
+  const consider = (d0, obj) => { if (d0 < hit && (!best || d0 < best.d)) best = { ...obj, d: d0 }; };
+  if (state.calibrate && state.mode === 'pro') {
+    for (const [key, side, pt] of calibPoints()) consider(dist(p, pt), { type: 'calib', key, side, from: { ...pt } });
+  }
+  if (!best && !state.lockL2 && state.layers.handles) {
+    for (const s of SIDES) for (const key of ['H', 'D', 'S', 'T']) consider(dist(p, state.vp.G[s][key]), { type: 'point', side: s, key });
+  }
+  if (!best && state.compare) {
+    const { vp } = state.vp;
+    if (Math.abs(p.x - (vp.x + state.split * vp.w)) < hit) best = { type: 'split' };
+  }
+  if (!best && !state.lockL2) for (const s of SIDES) if (pointInPoly(p, state.vp.G[s].outline)) best = { type: 'body', side: s, last: p };
+  if (!best) return;
+  state.drag = { ...best, logs: [] };
+  state.lockedVp = state.vp.vp;
+  if ((best.type === 'point' || best.type === 'body') && state.fadeDrag) state.hairAlpha = 0.15;
+  cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing';
+});
+cv.addEventListener('pointermove', (e) => {
+  const dr = state.drag; if (!dr) return;
+  const p = toImage(e);
+  if (dr.type === 'split') { const { vp } = state.vp; state.split = Math.min(0.98, Math.max(0.02, (p.x - vp.x) / vp.w)); }
+  else if (dr.type === 'calib') {
+    if (dr.side) state.base.sides[dr.side][dr.key] = p; else state.base[dr.key] = p;
+  } else {
+    const d = state.design[dr.side];
+    if (dr.type === 'point') d[dr.key] = p;
+    else { const dx = p.x - dr.last.x, dy = p.y - dr.last.y; for (const k of ['H', 'D', 'S', 'T']) d[k] = { x: d[k].x + dx, y: d[k].y + dy }; dr.last = p; }
+    dr.logs.push(...constrainAll([dr.side]));
+    if (state.mirror) dr.logs.push(...symmetrize(dr.side));
+  }
+  scheduleRender(); updateMeasure();
+});
+const endDrag = () => {
+  const dr = state.drag; if (!dr) return;
+  state.drag = null; state.lockedVp = null; cv.style.cursor = 'grab';
+  if (dr.type === 'calib') {
+    const to = dr.side ? state.base.sides[dr.side][dr.key] : state.base[dr.key];
+    state.calibLog.unshift({ time: new Date().toISOString(), point: dr.key, side: dr.side, from: dr.from, to: { ...to } });
+    renderLogs();
+  }
+  if (dr.logs?.length) pushConstraintLogs(dr.logs);
+  if (state.hairAlpha < 1) fadeHairTo(1); else render();
+  updateMeasure();
+};
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+window.addEventListener('resize', () => render());
+
+// ---------- 面板 ----------
+const fmt = (x, d = 1) => (x == null ? '—' : x.toFixed(d));
+function updateMeasure() {
+  if (!state.design) return;
+  const m = measure(state.base, state.design, state.params);
+  const rows = [
+    ['眉长 右 / 左', `${fmt(m.length.imgLeft)} / ${fmt(m.length.imgRight)} mm`],
+    ['眉头间距', `${fmt(m.headGap)} mm`],
+    ['唇点偏离中轴', `${fmt(m.lipOff)} mm`, m.lipOff > 3],
+    ['眉峰高低差', `${fmt(m.peakDiff)} mm`, m.peakDiff > 1.5],
+    ['峰轴交点差（点 2）', m.peakAxisDiff == null ? '—' : `${fmt(m.peakAxisDiff)} mm`, m.peakAxisDiff > 2],
+    ['脊轴交点差（点 1）', m.spineAxisDiff == null ? '—' : `${fmt(m.spineAxisDiff)} mm`, m.spineAxisDiff > 2],
+  ];
+  for (const s of SIDES) {
+    const x = m.sides[s], n = SIDE_NAME[s];
+    rows.push([`${n} 眉眼距（瞳孔上方）`, `${fmt(x.browEye)} mm ≈ ${fmt(x.browEyeIris)} 个瞳孔`]);
+    rows.push([`${n} 眉尾偏离尾向线`, `${fmt(x.tailOff)} mm`, x.tailOff > 2]);
+    rows.push([`${n} 眉尾`, x.tailDrop > 1 ? `低于眉头 ${fmt(x.tailDrop)} mm` : '不低于眉头', x.tailDrop > 1]);
+  }
+  $('#measure').innerHTML = rows.map(([a, b, w]) => `<tr><td>${a}</td><td class="${w ? 'warn' : ''}">${b}</td></tr>`).join('');
+  state.lastMeasure = m;
+}
+function renderLogs() {
+  $('#clog').innerHTML = state.constraintLog.length
+    ? state.constraintLog.slice(0, 12).map((l) => `<li>${l.time.slice(11, 19)} ${SIDE_NAME[l.side]}：${CONSTRAINT_TEXT[l.code]}</li>`).join('')
+    : '<li>暂无</li>';
+  $('#calLog').innerHTML = state.calibLog.length
+    ? state.calibLog.slice(0, 12).map((l) => `<li>${l.time.slice(11, 19)} ${l.side ? SIDE_NAME[l.side] : ''}${({ O: '原点', lip: '唇点', inner: '内角', outer: '外角', alar: '鼻翼', C: '眉心' })[l.point]}：移动 ${fmt(dist(l.from, l.to) * state.base.mmPerPx)} mm</li>`).join('')
+    : '<li>未校准（使用 AI 自动定位）</li>';
+}
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+function loadMyTemplates() { try { return JSON.parse(localStorage.getItem(MY_TPL_KEY)) || []; } catch { return []; } }
 function refreshChips() {
-  $('#tplList').innerHTML = Object.entries(TEMPLATES)
-    .map(([k, t]) => `<button data-k="${k}" class="${state.tplKey === k ? 'on' : ''}">${t.name}</button>`).join('');
+  $('#tplList').innerHTML = Object.entries(TEMPLATES).map(([k, t]) =>
+    `<button data-k="${k}" class="${state.tplKey === k ? 'on' : ''}">${t.name}<small>${t.face}</small></button>`).join('');
+  $('#styleList').innerHTML = Object.entries(STYLES).map(([k, s]) =>
+    `<button data-k="${k}" class="${state.styleKey === k ? 'on' : ''}">${s.name}<small>${s.tag}</small></button>`).join('');
   const mine = loadMyTemplates();
   $('#myTplList').innerHTML = mine.length
-    ? mine.map((t) => `<button data-id="${t.id}" class="${state.myTplId === t.id ? 'on' : ''}">${escapeHtml(t.name)}<span class="del" data-del="${t.id}">×</span></button>`).join('')
-    : '<span class="hint">把满意的设计存下来，下次一键套用到新客人脸上</span>';
+    ? mine.map((t) => `<button data-id="${t.id}" class="${state.myTplId === t.id ? 'on' : ''}">${esc(t.name)}<span class="del" data-del="${t.id}">×</span></button>`).join('')
+    : '<span class="hint">满意的设计存下来，下次一键套用到新客人脸上（按骨相比例换算）</span>';
+  $('#defects').innerHTML = Archive.DEFECTS.map((d) => {
+    const lv = state.defects[d] || 0;
+    return `<button data-d="${d}" class="lv${lv}">${d}${lv ? '·' + Archive.LEVELS[lv] : ''}</button>`;
+  }).join('');
 }
-function escapeHtml(s) { return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])); }
 function syncControls() {
+  if (state.params) {
+    $('#pHead').value = Math.round(state.params.head * 100);
+    $('#pSpine').value = Math.round(state.params.spine * 100);
+    $('#pLower').value = Math.round(state.params.lowerArc * 100);
+    $('#pSharp').value = Math.round(state.params.sharp * 100);
+  }
+  $('#sDensity').value = Math.round(state.style.density * 100);
+  $('#sLength').value = Math.round(state.style.length * 100);
+  $('#sWidth').value = Math.round(state.style.width * 100);
+  $('#sCurl').value = Math.round(state.style.curl * 100);
+  $('#color').value = state.color;
   $('#opacity').value = Math.round(state.opacity * 100);
   $('#soft').value = Math.round(state.soft * 100);
-  $('#thick').value = Math.round(state.thick * 100);
-  $('#color').value = state.color;
-  document.querySelectorAll('#styleSeg button').forEach((b) => b.classList.toggle('on', b.dataset.style === state.style));
-  document.querySelectorAll('#colors button').forEach((b) => b.classList.toggle('on', b.dataset.c === state.color));
+  $('#lockL2').checked = state.lockL2;
+  $('#mirror').checked = state.mirror;
+  $('#l2Controls').classList.toggle('locked', state.lockL2);
+  $$('#colors button').forEach((b) => b.classList.toggle('on', b.dataset.c === state.color));
+  $('#layerList').innerHTML = LAYERS.map(([k, n]) => `<label class="chk block"><input type="checkbox" data-layer="${k}" ${state.layers[k] ? 'checked' : ''}/> ${n}</label>`).join('');
+}
+function setMode(mode) {
+  state.mode = mode;
+  state.layers = { ...MODE_LAYERS[mode] };
+  if (mode === 'client') { state.calibrate = false; $('#calibrate').checked = false; }
+  document.body.classList.toggle('mode-client', mode === 'client');
+  document.body.classList.toggle('mode-pro', mode === 'pro');
+  $$('#modeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
+  syncControls(); render();
+}
+function setTab(t) {
+  $$('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+  $$('.tab').forEach((d) => { d.hidden = d.dataset.tab !== t; });
 }
 
+function onSlider(id, fn) { $(id).addEventListener('input', (e) => { fn(Number(e.target.value) / 100); render(); updateMeasure(); }); }
 function bindControls() {
   $('#colors').innerHTML = PIGMENTS.map(([n, c]) => `<button title="${n}" data-c="${c}" style="background:${c}"></button>`).join('');
-  $('#colors').addEventListener('click', (e) => { const c = e.target.dataset.c; if (c) { state.color = c; syncControls(); render(); } });
-  $('#color').addEventListener('input', (e) => { state.color = e.target.value; syncControls(); render(); });
-  $('#opacity').addEventListener('input', (e) => { state.opacity = e.target.value / 100; render(); });
-  $('#soft').addEventListener('input', (e) => { state.soft = e.target.value / 100; render(); });
-  $('#thick').addEventListener('input', (e) => { state.thick = e.target.value / 100; render(); updateMeasure(); });
-  $('#mirror').addEventListener('change', (e) => { state.mirror = e.target.checked; if (state.mirror && state.design) { symmetrize('imgLeft'); render(); updateMeasure(); } });
-  $('#showGuides').addEventListener('change', (e) => { state.showGuides = e.target.checked; render(); });
-  $('#showHandles').addEventListener('change', (e) => { state.showHandles = e.target.checked; render(); });
-  $('#compare').addEventListener('change', (e) => { state.compare = e.target.checked; render(); });
-  $('#reset').addEventListener('click', () => { state.thick = 1; syncControls(); applyTemplate(state.tplKey || 'standard'); });
-  $('#saveTpl').addEventListener('click', saveCurrentAsTemplate);
-  $('#export').addEventListener('click', exportImage);
-  $('#exportClose').addEventListener('click', () => { $('#exportModal').hidden = true; });
-  $('#exportModal').addEventListener('click', (e) => { if (e.target.id === 'exportModal') $('#exportModal').hidden = true; });
-  $('#styleSeg').addEventListener('click', (e) => { const s = e.target.dataset.style; if (s) { state.style = s; syncControls(); render(); } });
+  $('#tabs').addEventListener('click', (e) => { const t = e.target.dataset.tab; if (t) setTab(t); });
+  $('#modeSeg').addEventListener('click', (e) => { const m = e.target.dataset.mode; if (m) setMode(m); });
   $('#viewSeg').addEventListener('click', (e) => {
     const v = e.target.dataset.view; if (!v) return;
-    state.view = v;
-    document.querySelectorAll('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === v));
-    render();
+    state.view = v; $$('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === v)); render();
   });
-  $('#tplList').addEventListener('click', (e) => { const k = e.target.dataset.k; if (k && state.analysis) applyTemplate(k); });
+  $('#play').addEventListener('click', () => (state.anim ? stopAnim() : playAnim()));
+  $('#compare').addEventListener('change', (e) => { state.compare = e.target.checked; render(); });
+  // L2
+  $('#tplList').addEventListener('click', (e) => { const k = e.target.closest('button')?.dataset.k; if (k && state.base && !state.lockL2) applyTemplate(k); });
+  $('#lockL2').addEventListener('change', (e) => { state.lockL2 = e.target.checked; syncControls(); render(); });
+  $('#mirror').addEventListener('change', (e) => { state.mirror = e.target.checked; if (state.mirror && state.design) { symmetrize('imgLeft'); render(); updateMeasure(); } });
+  $('#calibrate').addEventListener('change', (e) => { state.calibrate = e.target.checked; render(); });
+  const P = (key) => (v) => { state.params[key] = v; constrainAll(); };
+  onSlider('#pHead', P('head')); onSlider('#pSpine', P('spine')); onSlider('#pLower', P('lowerArc')); onSlider('#pSharp', P('sharp'));
+  $('#snapTail').addEventListener('click', () => { if (state.design && !state.lockL2) snapTails(); });
+  $('#reset').addEventListener('click', () => { state.base = cloneBase(state.baseAuto); state.calibLog = []; renderLogs(); applyTemplate(state.tplKey || 'standard'); });
+  $('#saveTpl').addEventListener('click', () => {
+    if (!state.design) return;
+    const name = prompt('模板名称（例如：野生眉-少女感）', `我的模板 ${loadMyTemplates().length + 1}`); if (!name) return;
+    const list = loadMyTemplates();
+    list.push({ id: Date.now(), name, norm: toNorm(state.base, state.design), params: { ...state.params }, styleKey: state.styleKey, style: { ...state.style }, color: state.color, opacity: state.opacity, soft: state.soft });
+    localStorage.setItem(MY_TPL_KEY, JSON.stringify(list)); refreshChips();
+  });
   $('#myTplList').addEventListener('click', (e) => {
     const del = e.target.dataset.del;
-    if (del) { saveMyTemplates(loadMyTemplates().filter((t) => String(t.id) !== del)); refreshChips(); return; }
-    const id = e.target.closest('button')?.dataset.id;
-    const t = loadMyTemplates().find((x) => String(x.id) === id);
-    if (t && state.analysis) applyMyTemplate(t);
+    if (del) { localStorage.setItem(MY_TPL_KEY, JSON.stringify(loadMyTemplates().filter((t) => String(t.id) !== del))); refreshChips(); return; }
+    const t = loadMyTemplates().find((x) => String(x.id) === e.target.closest('button')?.dataset.id);
+    if (!t || !state.base) return;
+    if (!state.lockL2) { state.design = fromNorm(state.base, t.norm); state.params = { ...t.params }; constrainAll(); }
+    Object.assign(state, { styleKey: t.styleKey, style: { ...t.style }, color: t.color, opacity: t.opacity, soft: t.soft, myTplId: t.id, tplKey: null });
+    syncControls(); refreshChips(); render(); updateMeasure();
   });
+  // L3
+  $('#styleList').addEventListener('click', (e) => {
+    const k = e.target.closest('button')?.dataset.k; if (!k) return;
+    state.styleKey = k; state.style = { ...STYLES[k] }; syncControls(); refreshChips(); render();
+  });
+  const S = (key) => (v) => { state.style[key] = v; };
+  onSlider('#sDensity', S('density')); onSlider('#sLength', S('length')); onSlider('#sWidth', S('width')); onSlider('#sCurl', S('curl'));
+  $('#colors').addEventListener('click', (e) => { const c = e.target.dataset.c; if (c) { state.color = c; syncControls(); render(); } });
+  $('#color').addEventListener('input', (e) => { state.color = e.target.value; syncControls(); render(); });
+  onSlider('#opacity', (v) => { state.opacity = v; }); onSlider('#soft', (v) => { state.soft = v; });
+  $('#fadeDrag').addEventListener('change', (e) => { state.fadeDrag = e.target.checked; });
+  // L4
+  $('#layerList').addEventListener('change', (e) => { const k = e.target.dataset.layer; if (k) { state.layers[k] = e.target.checked; render(); } });
+  $('#showLabels').addEventListener('change', (e) => { state.labels = e.target.checked; render(); });
+  $('#speed').addEventListener('change', (e) => { state.speed = Number(e.target.value); });
+  // 导出
+  $('#export').addEventListener('click', () => { if (state.design) showModal({ img: makeCompare(), name: `眉型设计_${Date.now()}.jpg`, tip: '📱 手机：<b>长按图片</b> → 存储到相册 / 保存图片' }); });
+  $('#record').addEventListener('click', recordVideo);
+  $('#modalClose').addEventListener('click', closeModal);
+  $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+  // 照片
   $('#upload').addEventListener('change', async (e) => {
     const f = e.target.files[0]; if (!f) return;
-    const url = URL.createObjectURL(f);
-    document.querySelectorAll('#thumbs img').forEach((i) => i.classList.remove('on'));
-    await openPhoto(url);
-    URL.revokeObjectURL(url);
+    $$('#thumbs img').forEach((i) => i.classList.remove('on'));
+    state.recordId = null; state.refillMode = false; updateRecBanner();
+    const url = URL.createObjectURL(f); await openPhoto(url); URL.revokeObjectURL(url); e.target.value = '';
   });
+  bindArchive();
 }
+function closeModal() { $('#modal').hidden = true; const v = $('#modalVideo'); v.pause(); }
 
 async function loadGallery() {
   const list = await (await fetch('samples/credits.json')).json();
-  $('#thumbs').innerHTML = list.map((s, i) => `<img data-i="${i}" src="samples/${s.file}" alt="示例${i + 1}" title="${escapeHtml(s.person)} · ${escapeHtml(s.license)}" />`).join('');
+  $('#thumbs').innerHTML = list.map((s, i) => `<img data-i="${i}" src="samples/${s.file}" alt="示例${i + 1}" title="${esc(s.person)} · ${esc(s.license)}" />`).join('');
   $('#thumbs').addEventListener('click', (e) => {
     const i = e.target.dataset.i; if (i === undefined) return;
-    document.querySelectorAll('#thumbs img').forEach((im) => im.classList.toggle('on', im.dataset.i === i));
+    $$('#thumbs img').forEach((im) => im.classList.toggle('on', im.dataset.i === i));
+    state.recordId = null; state.refillMode = false; updateRecBanner();
     openPhoto(`samples/${list[i].file}`);
   });
   return list;
 }
 
-// 测试与调试入口
-window.__brow = { state, openPhoto, applyTemplate, exportImage, render, layer, blurLayer, geomOf, CANVAS_FILTER_OK, ready: null };
-
-window.__brow.ready = (async () => {
-  bindControls(); refreshChips();
-  // 手机屏幕上全脸视图里眉毛太小，默认进入眉部特写
-  if (window.innerWidth < 900) {
-    state.view = 'brow';
-    document.querySelectorAll('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === 'brow'));
+// ---------- L5 档案 ----------
+function snapshot(type, note) {
+  const m = state.lastMeasure || measure(state.base, state.design, state.params);
+  return {
+    date: new Date().toISOString(), type, note, operator: $('#fOperator').value.trim(),
+    L1: { base: cloneBase(state.base), calibrated: state.calibLog.length > 0, calibLog: state.calibLog.slice(), mirror: state.mirror },
+    L2: {
+      tplKey: state.tplKey, params: { ...state.params }, sides: cloneDesign(state.design), norm: toNorm(state.base, state.design),
+      axes: { peakAxisDiffMm: m.peakAxisDiff, spineAxisDiffMm: m.spineAxisDiff }, metrics: m, constraintLog: state.constraintLog.slice(),
+    },
+    L3: { styleKey: state.styleKey, styleVersion: STYLES[state.styleKey]?.version, style: { ...state.style }, color: state.color, opacity: state.opacity, soft: state.soft },
+  };
+}
+/** 还原档案版本。sameImage=true：同一张原图，四点与基准按原坐标还原；false：新照片，按骨相比例换算 */
+function restoreVersion(v, sameImage) {
+  if (sameImage) { state.base = cloneBase(v.L1.base); state.design = cloneDesign(v.L2.sides); state.calibLog = v.L1.calibLog?.slice() || []; }
+  else state.design = fromNorm(state.base, v.L2.norm);
+  state.params = { ...v.L2.params }; state.tplKey = v.L2.tplKey; state.mirror = v.L1.mirror ?? true;
+  Object.assign(state, { styleKey: v.L3.styleKey, style: { ...v.L3.style }, color: v.L3.color, opacity: v.L3.opacity, soft: v.L3.soft });
+  if (!sameImage) constrainAll();
+  syncControls(); refreshChips(); renderLogs(); render(); updateMeasure();
+}
+function formData() {
+  return {
+    name: $('#fName').value.trim(), operator: $('#fOperator').value.trim(), date: $('#fDate').value,
+    refillDays: Number($('#fRefill').value) || 30,
+    defects: Object.entries(state.defects).filter(([, l]) => l).map(([tag, level]) => ({ tag, level: Archive.LEVELS[level] })),
+    strategy: $('#fStrategy').value.trim(), note: $('#fNote').value.trim(),
+  };
+}
+function fillForm(r) {
+  $('#fName').value = r.name || ''; $('#fOperator').value = r.operator || '';
+  $('#fDate').value = (r.date || '').slice(0, 10); $('#fRefill').value = r.refillDays || 30;
+  $('#fStrategy').value = r.strategy || ''; $('#fNote').value = r.note || '';
+  state.defects = {}; for (const d of r.defects || []) state.defects[d.tag] = Archive.LEVELS.indexOf(d.level);
+  $('#fConsent').checked = !!r.consent; refreshChips();
+}
+async function saveArchive(asVersion) {
+  if (!state.design) return alert('请先打开一张照片');
+  const f = formData();
+  if (!f.name) return alert('请填写客人姓名');
+  if (!$('#fConsent').checked) return alert('请先确认客人已同意在本机保存照片与方案');
+  const type = state.refillMode ? 'refill' : 'design';
+  const snap = snapshot(type, f.note);
+  snap.designImg = await toBlob(designImage());
+  snap.compareImg = await toBlob(makeCompare(), 0.85);
+  let rec;
+  if (asVersion && state.recordId) {
+    rec = await Archive.getRecord(state.recordId);
+    Object.assign(rec, f, { consent: true });
+    rec.versions.push({ ...snap, v: rec.versions.length + 1 });
+    if (type === 'refill') rec.refills = [...(rec.refills || []), snap.date];
+    if (state.refillMode) rec.photo = await toBlob(state.img, 0.9); // 补色用新照片时，原图更新为本次照片
+  } else {
+    rec = { id: 'r' + Date.now(), createdAt: new Date().toISOString(), consent: true, ...f, photo: await toBlob(state.img, 0.9), versions: [{ ...snap, v: 1 }], refills: [] };
   }
+  await Archive.putRecord(rec);
+  state.recordId = rec.id; state.refillMode = false;
+  updateRecBanner(); await renderRecords();
+  setStatus(`已保存：${rec.name} 第 ${rec.versions.length} 版`);
+  return rec;
+}
+let recordURLs = [];
+async function renderRecords() {
+  recordURLs.forEach((u) => URL.revokeObjectURL(u)); recordURLs = [];
+  const q = $('#search').value.trim();
+  const list = (await Archive.listRecords()).filter((r) => !q || r.name.includes(q)).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  const today = new Date();
+  $('#records').innerHTML = list.length ? list.map((r) => {
+    const last = r.versions[r.versions.length - 1];
+    const u = URL.createObjectURL(last.designImg || r.photo); recordURLs.push(u);
+    const nx = Archive.nextRefill(r), due = nx <= today;
+    return `<div class="rec" data-id="${r.id}"><img src="${u}" alt="" />
+      <div class="info"><b>${esc(r.name)}</b> · ${esc(r.operator || '')}
+        <small>${last.date.slice(0, 10)} · 共 ${r.versions.length} 版 · 补色 ${r.refills?.length || 0} 次</small>
+        <small class="${due ? 'due' : ''}">下次补色 ${nx.toISOString().slice(0, 10)}${due ? '（已到期）' : ''}</small>
+        <small>${(r.defects || []).map((d) => esc(d.tag + d.level)).join('、')}</small></div>
+      <div><button data-act="open">打开</button><br/><button data-act="refill">补色</button><br/><button data-act="del">删除</button></div></div>`;
+  }).join('') : '<p class="hint">还没有档案</p>';
+}
+function updateRecBanner() {
+  const b = $('#recBanner');
+  $('#saveVer').disabled = !state.recordId;
+  if (!state.recordId) { b.hidden = true; $('#banner').hidden = true; return; }
+  b.hidden = false;
+  b.textContent = state.refillMode ? '补色模式：已调出上次的四点与眉脊参数，L2 框架已锁定，只需调整 L3 毛流 / 颜色后"存为新版本"。' : '已打开档案，修改后可"存为当前档案新版本"。';
+  $('#banner').hidden = !state.refillMode; $('#banner').textContent = '补色模式 · L2 已锁定';
+}
+let pendingRefill = null;
+function bindArchive() {
+  $('#fDate').value = new Date().toISOString().slice(0, 10);
+  $('#defects').addEventListener('click', (e) => {
+    const d = e.target.closest('button')?.dataset.d; if (!d) return;
+    state.defects[d] = ((state.defects[d] || 0) + 1) % 4; refreshChips();
+  });
+  $('#saveNew').addEventListener('click', () => saveArchive(false));
+  $('#saveVer').addEventListener('click', () => saveArchive(true));
+  $('#search').addEventListener('input', renderRecords);
+  $('#records').addEventListener('click', async (e) => {
+    const act = e.target.dataset.act; if (!act) return;
+    const id = e.target.closest('.rec').dataset.id;
+    const r = await Archive.getRecord(id);
+    const last = r.versions[r.versions.length - 1];
+    if (act === 'del') { if (confirm(`删除 ${r.name} 的全部档案？此操作无法恢复`)) { await Archive.deleteRecord(id); if (state.recordId === id) state.recordId = null; updateRecBanner(); renderRecords(); } return; }
+    fillForm(r);
+    if (act === 'open') {
+      state.refillMode = false; state.lockL2 = false;
+      const u = URL.createObjectURL(r.photo); await openPhoto(u, { restore: last, sameImage: true }); URL.revokeObjectURL(u);
+      state.recordId = id; updateRecBanner();
+    } else if (act === 'refill') {
+      if (confirm('补色：是否拍摄 / 上传今天的新照片？\n确定 = 新照片（按骨相比例套用上次方案）\n取消 = 使用原照片')) {
+        pendingRefill = { id, last }; $('#refillUpload').click();
+      } else {
+        const u = URL.createObjectURL(r.photo); await openPhoto(u, { restore: last, sameImage: true }); URL.revokeObjectURL(u);
+        enterRefill(id);
+      }
+    }
+  });
+  $('#refillUpload').addEventListener('change', async (e) => {
+    const f = e.target.files[0]; if (!f || !pendingRefill) return;
+    const u = URL.createObjectURL(f);
+    const ok = await openPhoto(u, { restore: pendingRefill.last, sameImage: false }); URL.revokeObjectURL(u);
+    if (ok) enterRefill(pendingRefill.id);
+    pendingRefill = null; e.target.value = '';
+  });
+  $('#backup').addEventListener('click', async () => {
+    const blob = await Archive.exportAll();
+    const a = document.createElement('a'); a.download = `眉型档案备份_${new Date().toISOString().slice(0, 10)}.json`; a.href = URL.createObjectURL(blob); a.click();
+  });
+  $('#restore').addEventListener('change', async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try { const n = await Archive.importAll(f); alert(`已导入 ${n} 份档案`); renderRecords(); } catch (err) { alert('导入失败：' + err.message); }
+    e.target.value = '';
+  });
+}
+function enterRefill(id) {
+  state.recordId = id; state.refillMode = true; state.lockL2 = true;
+  syncControls(); updateRecBanner(); render(); setTab('l3');
+}
+
+// ---------- 启动 ----------
+window.__brow = {
+  state, openPhoto, applyTemplate, render, playAnim, stopAnim, recordVideo, saveArchive, renderRecords, makeCompare,
+  setMode, setTab, snapTails, Archive, CANVAS_FILTER_OK, ready: null,
+};
+window.__brow.ready = (async () => {
+  bindControls(); refreshChips(); syncControls(); renderLogs();
+  if (window.innerWidth < 900) { state.view = 'brow'; $$('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === 'brow')); }
   const list = await loadGallery();
+  renderRecords().catch(() => {});
   await initModel();
   setStatus('模型就绪：选择示例照片或上传客人照片');
-  document.querySelector('#thumbs img')?.classList.add('on');
+  $('#thumbs img')?.classList.add('on');
   await openPhoto(`samples/${list[0].file}`);
 })().catch((err) => { console.error(err); setStatus('加载失败：' + err.message); });
