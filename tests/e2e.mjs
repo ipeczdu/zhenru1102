@@ -10,7 +10,9 @@ const errs = []; page.on('pageerror', (e) => errs.push(e.message)); page.on('con
 let dismissNext = false;
 page.on('dialog', (d) => { if (dismissNext) { dismissNext = false; return d.dismiss(); } d.accept(d.type() === 'prompt' ? '测试模板' : undefined); });
 await page.goto('http://localhost:8765/index.html');
+await page.screenshot({ path: `${OUT}/splash.png` });
 await page.waitForFunction(() => window.__brow?.state.design, null, { timeout: 120000 });
+await page.click('#enterApp');
 const B = (fn, a) => page.evaluate(fn, a);
 // 客户模式 + 各风格
 await page.click('#modeSeg button[data-mode="client"]');
@@ -68,7 +70,8 @@ await page.click('#tabs button[data-tab="archive"]');
 await page.click('#records .rec button[data-act="open"]');
 await page.waitForFunction(() => window.__brow.state.recordId);
 const after = await B(() => JSON.stringify(window.__brow.state.design));
-console.log('restore exact:', before === after);
+const maxDiff = (a, b) => { a = JSON.parse(a); b = JSON.parse(b); let m = 0; for (const sd in a) for (const k in a[sd]) { const x = a[sd][k], y = b[sd][k]; m = Math.max(m, typeof x === 'number' ? Math.abs(x - y) : Math.hypot(x.x - y.x, x.y - y.y)); } return m; };
+console.log('restore exact:', before === after, 'max diff px', maxDiff(before, after));
 dismissNext = true;
 await page.click('#records .rec button[data-act="refill"]');
 await page.waitForFunction(() => window.__brow.state.refillMode);
@@ -93,5 +96,77 @@ const [dv] = await Promise.all([page.waitForEvent('download'), page.click('#moda
 await dv.saveAs(OUT + '/video.' + dv.suggestedFilename().split('.').pop());
 await page.click('#modalClose');
 await page.screenshot({ path: OUT + '/ui_pro.png' });
+
+// ---------- 02 版 ----------
+const st = () => B(() => JSON.parse(JSON.stringify(window.__brow.state.design)));
+const near = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < 0.01;
+await page.click('#tabs button[data-tab="l2"]');
+await page.uncheck('#lockL2'); // 上面补色流程锁定了 L2
+// 上眉头：默认约 10mm，拖远会被限制在 4–16mm
+console.log('headUp mm', await B(() => window.__brow.state.lastMeasure.sides.imgLeft.headUp.toFixed(1)));
+p = await scr('imgLeft', 'Hu'); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move(p.x, p.y - 400, { steps: 4 }); await page.mouse.up();
+console.log('headUp after big drag', await B(() => window.__brow.state.lastMeasure.sides.imgLeft.headUp.toFixed(1)), (await page.textContent('#clog')).includes('上眉头'));
+// 脊线左右分离：关闭脊线联动后，拖左侧脊点不影响右侧
+await page.uncheck('#mirrorSpine');
+let d0 = await st();
+p = await scr('imgLeft', 'S'); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move(p.x + 15, p.y - 4, { steps: 3 }); await page.mouse.up();
+let d1 = await st();
+console.log('spine split: left moved', !near(d0.imgLeft.S, d1.imgLeft.S), 'right kept', near(d0.imgRight.S, d1.imgRight.S), 'frame still mirrored', near(d0.imgRight.D, d1.imgRight.D));
+// 脊线高低（Hm 点）
+p = await scr('imgLeft', 'Hmid'); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move(p.x, p.y - 6, { steps: 3 }); await page.mouse.up();
+d1 = await st(); console.log('spine off left / right', d1.imgLeft.off.toFixed(2), d1.imgRight.off.toFixed(2));
+// 框架左右分离
+await page.uncheck('#mirror');
+d0 = await st();
+p = await scr('imgRight', 'T'); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move(p.x + 10, p.y - 10, { steps: 3 }); await page.mouse.up();
+d1 = await st(); console.log('frame split: right T moved', !near(d0.imgRight.T, d1.imgRight.T), 'left T kept', near(d0.imgLeft.T, d1.imgLeft.T));
+// 眉峰—脊点绑定
+await page.check('#bindDS');
+d0 = await st();
+p = await scr('imgLeft', 'D'); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move(p.x + 8, p.y, { steps: 3 }); await page.mouse.up();
+d1 = await st();
+console.log('bind D-S: dD', (d1.imgLeft.D.x - d0.imgLeft.D.x).toFixed(2), 'dS', (d1.imgLeft.S.x - d0.imgLeft.S.x).toFixed(2));
+await page.uncheck('#bindDS');
+// 方向键微调 0.2mm
+d0 = await st(); await page.click('#nudge [data-n="right"]'); d1 = await st();
+console.log('nudge mm', await B(([a, b]) => (Math.hypot(b.x - a.x, b.y - a.y) * window.__brow.state.base.mmPerPx).toFixed(2), [d0.imgLeft.D, d1.imgLeft.D]));
+await page.check('#mirror'); await page.check('#mirrorSpine');
+d1 = await st(); console.log('relinked', await B(() => window.__brow.state.lastMeasure.peakDiff.toFixed(2)));
+// ± 按钮
+const v0 = await page.inputValue('#pSpine'); await page.locator('#pSpine').locator('xpath=following-sibling::button[1]').click();
+console.log('stepper', v0, '→', await page.inputValue('#pSpine'));
+await page.locator('#cv').screenshot({ path: OUT + '/v2_split.png' });
+// 毛流根数
+await page.click('#tabs button[data-tab="l3"]'); await page.click('#styleList button[data-k="hair"]');
+for (const n of [40, 400]) { await B((n) => { const e = document.querySelector('#sCount'); e.value = n; e.dispatchEvent(new Event('input')); }, n); await page.locator('#cv').screenshot({ path: `${OUT}/count_${n}.png` }); }
+console.log('count', await B(() => window.__brow.state.style.count));
+// 01 版存档兼容：没有 Hu / off、style 只有 density
+const compat = await B(async () => {
+  const w = window.__brow, s = w.state;
+  const v = JSON.parse(JSON.stringify({ L1: { base: s.base, mirror: true }, L2: { tplKey: 'standard', params: s.params, sides: s.design }, L3: { styleKey: 'hair', style: { name: '线条眉', powder: .25, hair: 1, density: .6, length: .6, width: .5, curl: .3, vertical: 0, headLight: .2, tailTaper: .5 }, color: '#5a3e2b', opacity: .8, soft: .45 } }));
+  for (const sd of ['imgLeft', 'imgRight']) { delete v.L2.sides[sd].Hu; delete v.L2.sides[sd].off; }
+  await w.openPhoto('samples/face01.jpg', { restore: v, sameImage: true });
+  return { count: s.style.count, hu: !!s.design.imgLeft.Hu, headUp: s.lastMeasure.sides.imgLeft.headUp.toFixed(1) };
+});
+console.log('v01 compat', JSON.stringify(compat));
+// 风格库 / 拍摄示范
+await page.click('#pageSeg button[data-page="library"]'); await page.click('#libTpl [data-tpl="yuanshan"]'); await page.click('#libStyle [data-style="wild"]');
+await page.screenshot({ path: OUT + '/library.png', fullPage: true });
+await page.click('#libUse');
+console.log('library use', await B(() => [window.__brow.state.tplKey, window.__brow.state.styleKey, window.__brow.state.page]));
+await page.click('#pageSeg button[data-page="demo"]'); await page.waitForTimeout(1500);
+await page.screenshot({ path: OUT + '/demo.png', fullPage: true });
+await page.click('#pageSeg button[data-page="studio"]');
+// 鲁棒性：fixtures 识别与拍摄提醒
+for (const f of JSON.parse(fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures/credits.json')))) {
+  const r = await B(async (file) => {
+    const w = window.__brow; const ok = await w.openPhoto('tests/fixtures/' + file);
+    if (!ok) return { ok };
+    const m = w.state.lastMeasure;
+    return { ok, warn: w.state.quality.items.filter((i) => i.level).map((i) => `${i.label}${i.value}`), peakAxisDiff: m.peakAxisDiff?.toFixed(2), headGap: m.headGap.toFixed(1) };
+  }, f.file);
+  console.log('fixture', f.file, f.why, JSON.stringify(r));
+  await page.locator('#cv').screenshot({ path: `${OUT}/fx_${f.file.replace('.jpg', '')}.png` });
+}
 console.log('errors', errs);
 await browser.close();

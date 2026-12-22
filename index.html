@@ -3,12 +3,30 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
-  <title>可视化眉型设计系统</title>
+  <title>答塔 · 可视化眉型设计</title>
+  <meta name="theme-color" content="#e0a82e" />
   <link rel="stylesheet" href="src/style.css" />
 </head>
 <body class="mode-pro">
+  <div id="splash" class="splash">
+    <div class="splash-in">
+      <div class="seal">答塔</div>
+      <h1 class="splash-title">可视化眉型设计</h1>
+      <p class="splash-sub">灰组定基 · 拖点定形 · 红脊定视觉</p>
+      <p class="splash-load" id="splashLoad">正在加载 AI 模型…</p>
+      <button id="enterApp" class="btn primary">进入设计台</button>
+      <button id="enterDemo" class="btn">先看拍摄示范</button>
+      <p class="hint">照片与档案只保存在本机浏览器，不上传</p>
+    </div>
+  </div>
+
   <header>
-    <h1>可视化眉型设计</h1>
+    <h1 class="brand"><span class="seal sm">答塔</span>眉型设计</h1>
+    <nav class="seg" id="pageSeg">
+      <button data-page="studio" class="on">设计台</button>
+      <button data-page="library">风格库</button>
+      <button data-page="demo">拍摄示范</button>
+    </nav>
     <div class="seg" id="modeSeg">
       <button data-mode="client">客户模式</button>
       <button data-mode="pro" class="on">专业模式</button>
@@ -16,7 +34,7 @@
     <span id="status">正在加载 AI 模型…</span>
   </header>
 
-  <main>
+  <main id="studio" class="page">
     <section class="stage">
       <div class="toolbar">
         <div class="seg" id="viewSeg">
@@ -28,7 +46,7 @@
         <span id="banner" class="banner" hidden></span>
       </div>
       <div class="canvas-wrap"><canvas id="cv"></canvas></div>
-      <p class="hint">口诀：灰组定基，四拖点头 / 峰 / 脊 / 尾，两轴自动算，红脊定视觉。拖动圆点调整，拖动眉毛内部整体移动。</p>
+      <p class="hint">口诀：灰组定基，拖点头 / 上眉头 / 峰 / 脊 / 尾，两轴自动算，红脊定视觉。拖动圆点调整（红色空心小点 = 脊线高低），拖动眉毛内部整体移动。</p>
     </section>
 
     <aside class="panel">
@@ -45,7 +63,9 @@
         <label class="btn primary">📷 上传 / 拍照
           <input id="upload" type="file" accept="image/*" capture="user" hidden />
         </label>
-        <p class="hint">拍摄要求：正脸、中性表情、光线均匀、露出整条眉毛。</p>
+        <p class="hint">拍摄要求：正脸、中性表情、光线均匀、露出整条眉毛。<a href="#" id="toDemo">查看拍摄示范 ›</a></p>
+        <h2>本张照片质量检查</h2>
+        <ul id="quality" class="quality"><li class="hint">打开照片后自动检查</li></ul>
         <p class="hint">示例照片（公有领域，见 samples/credits.json）</p>
         <div id="thumbs"></div>
       </div>
@@ -55,11 +75,23 @@
         <div id="l2Controls">
           <h2>基础眉型模板</h2>
           <div id="tplList" class="chips"></div>
-          <label class="chk block"><input type="checkbox" id="mirror" checked /> 左右对称联动（关闭后单边调整）</label>
-          <label class="row">眉头厚度 <input type="range" id="pHead" min="50" max="160" /></label>
+          <h2>联动方式</h2>
+          <label class="chk block"><input type="checkbox" id="mirror" checked /> 框架左右对称联动（眉头 / 上眉头 / 眉峰 / 眉尾）</label>
+          <label class="chk block"><input type="checkbox" id="mirrorSpine" checked /> 脊线左右对称联动（关闭后左右脊线分开编辑）</label>
+          <label class="chk block"><input type="checkbox" id="bindDS" /> 眉峰与脊点绑定拖动</label>
+          <h2>点位微调 <small id="selName" class="hint"></small></h2>
+          <p class="hint">点一下画面上的点选中，再用方向键微调（每次 0.2mm）。</p>
+          <div class="nudge" id="nudge">
+            <button data-n="up">▲</button><button data-n="left">◀</button><button data-n="down">▼</button><button data-n="right">▶</button>
+          </div>
+          <div class="chips" id="selSide"></div>
+          <h2>框架参数</h2>
           <label class="row">眉脊粗度 <input type="range" id="pSpine" min="15" max="90" /></label>
           <label class="row">下缘弧度 <input type="range" id="pLower" min="0" max="120" /></label>
           <label class="row">眉峰尖锐 <input type="range" id="pSharp" min="0" max="100" /></label>
+          <label class="row">上眉头高度 mm <input type="range" id="pHeadUp" min="40" max="160" step="1" data-scale="10" /></label>
+          <label class="row">脊线高低 % <input type="range" id="pSpineOff" min="-35" max="35" step="1" /></label>
+          <label class="chk block"><input type="checkbox" id="ticksOn" checked /> 显示轮廓刻度 1–6</label>
           <button id="snapTail" class="btn">眉尾对齐尾向线（左右各自对应）</button>
           <button id="reset" class="btn">↺ 按模板重新自动定位</button>
         </div>
@@ -81,7 +113,7 @@
       <div class="tab" data-tab="l3" hidden>
         <h2>风格模板</h2>
         <div id="styleList" class="chips"></div>
-        <label class="row">密度 <input type="range" id="sDensity" min="0" max="100" /></label>
+        <label class="row">毛流根数 <input type="range" id="sCount" min="0" max="400" step="5" data-scale="1" /></label>
         <label class="row">长度 <input type="range" id="sLength" min="20" max="100" /></label>
         <label class="row">粗细 <input type="range" id="sWidth" min="0" max="100" /></label>
         <label class="row">弧度 <input type="range" id="sCurl" min="0" max="100" /></label>
@@ -139,6 +171,38 @@
       </div>
     </aside>
   </main>
+
+  <section id="library" class="page sub" hidden>
+    <h2 class="page-title">风格库</h2>
+    <p class="hint">按当前照片实时预览。先选眉型（L2 框架），再选毛流风格（L3），点"用这个设计"回到设计台继续微调。</p>
+    <h3>眉型</h3>
+    <div id="libTpl" class="lib-grid"></div>
+    <h3>毛流风格</h3>
+    <div id="libStyle" class="lib-grid"></div>
+    <div class="lib-bar"><span id="libPick"></span><button id="libUse" class="btn primary inline">用这个设计</button></div>
+  </section>
+
+  <section id="demo" class="page sub" hidden>
+    <h2 class="page-title">拍摄示范</h2>
+    <div class="demo">
+      <figure class="demo-fig"><canvas id="demoCv"></canvas><figcaption>示范照片演示正脸、平视、眉毛完整露出（公有领域照片）。原照片在笑，实际给客人拍时请保持不笑、嘴巴闭合。</figcaption></figure>
+      <div>
+        <h3>拍照标准</h3>
+        <ol class="std">
+          <li><b>正脸平视</b>：鼻尖对准两眼中间，双眼保持水平，不歪头、不仰头低头。</li>
+          <li><b>中性表情</b>：不挑眉、不皱眉、不笑，嘴巴自然闭合。</li>
+          <li><b>光线均匀</b>：面向窗户或环形灯，避免侧光、顶光和强阴影；不开美颜、滤镜。</li>
+          <li><b>露出眉毛</b>：刘海全部撩起，眉毛与发际线之间无遮挡；不戴眼镜。</li>
+          <li><b>距离合适</b>：脸部占画面高度的一半以上，手机与脸同高，距离约 40–60cm。</li>
+          <li><b>素颜</b>：卸掉眉妆，方便识别原生眉形。</li>
+        </ol>
+        <p class="hint">上传后系统会自动检查歪头、转头、人脸大小和光线，不合格的项目会标红。</p>
+        <label class="btn primary">📷 按示范拍照 / 上传
+          <input id="demoUpload" type="file" accept="image/*" capture="user" hidden />
+        </label>
+      </div>
+    </div>
+  </section>
 
   <div id="modal" class="modal" hidden>
     <div class="modal-box">

@@ -1,0 +1,38 @@
+[
+ {
+  "file": "c08.jpg",
+  "person": "Jill Tokuda",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Rep._Jill_Tokuda_official_photo,_118th_Congress_(1).jpg",
+  "license": "Public domain",
+  "author": "U.S. House of Representatives",
+  "why": "头部倾斜约 4.5°"
+ },
+ {
+  "file": "c14.jpg",
+  "person": "Leroy Chiao 焦立中",
+  "sex": "男",
+  "source": "https://commons.wikimedia.org/wiki/File:Leroy_Chiao_Astronaut.jpg",
+  "license": "Public domain",
+  "author": "",
+  "why": "头部倾斜约 4.8°"
+ },
+ {
+  "file": "c15.jpg",
+  "person": "Ed Lu 卢杰",
+  "sex": "男",
+  "source": "https://commons.wikimedia.org/wiki/File:Edward_Tsang_Lu.jpg",
+  "license": "Public domain",
+  "author": "NASA",
+  "why": "人脸较小（外眼角间距约 110px）"
+ },
+ {
+  "file": "c06.jpg",
+  "person": "Tammy Duckworth",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Tammy_Duckworth,_official_portrait,_115th_Congress.jpg",
+  "license": "Public domain",
+  "author": "U.S. Senate Photographic Studio; Renee Bouchard",
+  "why": "光线偏暗、人脸偏小"
+ }
+]

@@ -4,12 +4,21 @@
 import { at, add, sub, mul, dot, norm, lerpP, smooth, dist } from './geometry.js';
 
 // 风格模板：气质标签、毛流方向预设、密度/粗细/长度/弧度、色度分布（眉头淡、眉脊浓、眉尾收）
+// count = 每侧毛流根数（02 版：基础眉形模板下毛流数量可调）
 export const STYLES = {
-  powder: { name: '雾眉', tag: '柔和 · 妆感', version: '1.0', powder: 1.0, hair: 0, density: 0.0, length: 0.5, width: 0.5, curl: 0.2, vertical: 0, headLight: 0.12, tailTaper: 0.45 },
-  hair: { name: '线条眉', tag: '清晰 · 根根分明', version: '1.0', powder: 0.25, hair: 1, density: 0.6, length: 0.6, width: 0.5, curl: 0.3, vertical: 0, headLight: 0.2, tailTaper: 0.5 },
-  wild: { name: '野生眉', tag: '少女 · 毛流感', version: '1.0', powder: 0.2, hair: 1, density: 0.8, length: 0.85, width: 0.45, curl: 0.15, vertical: 0.55, headLight: 0.3, tailTaper: 0.55 },
-  combo: { name: '雾+线', tag: '百搭 · 立体', version: '1.0', powder: 0.6, hair: 0.8, density: 0.45, length: 0.55, width: 0.45, curl: 0.25, vertical: 0, headLight: 0.15, tailTaper: 0.5 },
+  powder: { name: '雾眉', tag: '柔和 · 妆感', version: '2.0', powder: 1.0, hair: 0, count: 0, length: 0.5, width: 0.5, curl: 0.2, vertical: 0, headLight: 0.12, tailTaper: 0.45 },
+  hair: { name: '线条眉', tag: '清晰 · 根根分明', version: '2.0', powder: 0.25, hair: 1, count: 140, length: 0.6, width: 0.5, curl: 0.3, vertical: 0, headLight: 0.2, tailTaper: 0.5 },
+  wild: { name: '野生眉', tag: '少女 · 毛流感', version: '2.0', powder: 0.2, hair: 1, count: 190, length: 0.85, width: 0.45, curl: 0.15, vertical: 0.55, headLight: 0.3, tailTaper: 0.55 },
+  combo: { name: '雾+线', tag: '百搭 · 立体', version: '2.0', powder: 0.6, hair: 0.8, count: 110, length: 0.55, width: 0.45, curl: 0.25, vertical: 0, headLight: 0.15, tailTaper: 0.5 },
 };
+export const MAX_HAIRS = 400;
+/** 兼容 01 版存档（density → count） */
+export function normalizeStyle(st) {
+  const o = { ...st };
+  if (o.count == null) o.count = Math.round((o.density || 0) * 230);
+  if (o.count > 0 && !o.hair) o.hair = 1;
+  return o;
+}
 
 export function rgba(hex, a) {
   const n = parseInt(hex.slice(1), 16);
@@ -53,10 +62,10 @@ export function drawPowder(c, g, st, color) {
 
 /** 毛流层 */
 export function drawHair(c, g, st, color, seed) {
-  if (!st.hair || st.density <= 0) return 0;
+  const count = Math.max(0, Math.min(MAX_HAIRS, Math.round(st.count || 0)));
+  if (!count) return 0;
   const N = g.lower.length - 1;
   const r = rng(seed);
-  const count = Math.round(st.density * (g.chordLen / g.th) * 70);
   c.save();
   c.clip(pathOf(g.outline));
   c.lineCap = 'round';

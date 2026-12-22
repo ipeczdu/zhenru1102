@@ -1,9 +1,10 @@
 import { FaceLandmarker, FilesetResolver } from '../vendor/vision_bundle.mjs';
 import {
   SIDES, SIDE_NAME, TEMPLATES, CONSTRAINT_TEXT, detectBase, frameFrom, buildBrow, autoDesign, constrain,
-  measure, toNorm, fromNorm, cloneDesign, cloneBase, add, sub, mul, dot, norm, dist, lerpP,
+  measure, toNorm, fromNorm, cloneDesign, cloneBase, add, sub, mul, dot, norm, dist, lerpP, mid,
+  KEYS, HEAD_UP_MM, contourTicks, photoQuality,
 } from './geometry.js';
-import { STYLES, drawPowder, drawHair } from './hair.js';
+import { STYLES, MAX_HAIRS, normalizeStyle, drawPowder, drawHair } from './hair.js';
 import * as Archive from './archive.js';
 
 const $ = (s) => document.querySelector(s);
@@ -19,12 +20,12 @@ const PIGMENTS = [['咖啡棕', '#5a3e2b'], ['灰棕', '#6b5a4e'], ['浅棕', '#
 const LAYERS = [
   ['anchors', 'L1 基准点（灰组）'], ['lines', 'L1 比例线：中轴 / 水平线 / V 三角 / 尾向线'],
   ['lower', 'L2 下缘线（绿）'], ['upper', 'L2 上轮廓'], ['spine', 'L2 眉脊线（红）'], ['axes', 'L2 峰轴 / 脊轴'],
-  ['l3', 'L3 毛流与色度'], ['handles', '四个拖动点'],
+  ['ticks', 'L2 轮廓刻度 1–6'], ['l3', 'L3 毛流与色度'], ['handles', '拖动点'],
 ];
 const ALL_ON = Object.fromEntries(LAYERS.map(([k]) => [k, true]));
 const MODE_LAYERS = {
   pro: { ...ALL_ON },
-  client: { anchors: false, lines: false, lower: false, upper: false, spine: false, axes: false, l3: true, handles: true },
+  client: { anchors: false, lines: false, lower: false, upper: false, spine: false, axes: false, ticks: false, l3: true, handles: true },
 };
 // 推荐动画分镜（文档第 8–15 条）
 const STAGES = [
@@ -42,8 +43,9 @@ const FULL = Object.fromEntries(STAGES.map(([k]) => [k, 1]));
 
 const state = {
   img: null, base: null, baseAuto: null, design: null, params: null, tplKey: 'standard', myTplId: null,
-  styleKey: 'combo', style: { ...STYLES.combo }, color: '#5a3e2b', opacity: 0.8, soft: 0.45,
-  mirror: true, lockL2: false, calibrate: false, fadeDrag: true,
+  styleKey: 'combo', style: normalizeStyle(STYLES.combo), color: '#5a3e2b', opacity: 0.8, soft: 0.45,
+  mirror: true, mirrorSpine: true, bindDS: false, sel: { side: 'imgLeft', key: 'D' }, quality: null,
+  lockL2: false, calibrate: false, fadeDrag: true, page: 'studio',
   mode: 'pro', layers: { ...MODE_LAYERS.pro }, labels: true, speed: 1,
   view: 'face', compare: false, split: 0.5, hairAlpha: 1,
   drag: null, lockedVp: null, vp: null, anim: null, recording: false,
@@ -85,10 +87,32 @@ async function openPhoto(src, opts = {}) {
   state.baseAuto = detectBase(pts);
   state.base = cloneBase(state.baseAuto);
   state.constraintLog = []; state.calibLog = [];
+  state.quality = checkQuality(img, state.base); renderQuality();
   if (opts.restore) restoreVersion(opts.restore, opts.sameImage !== false);
   else applyTemplate(state.tplKey || 'standard');
-  setStatus('识别完成：可拖动四点调整');
+  const bad = state.quality.items.filter((i) => i.level >= 2);
+  setStatus(bad.length ? `识别完成 · 拍摄提醒：${bad.map((i) => i.label).join('、')}（见"照片"页）` : '识别完成：可拖动点位调整');
   return true;
+}
+
+// ---------- 拍摄质量 ----------
+function checkQuality(img, base) {
+  const W = img.width, H = img.height;
+  const data = img.getContext('2d').getImageData(0, 0, W, H).data;
+  const lum = (p, r) => {
+    let s = 0, n = 0; const R = Math.max(2, Math.round(r)), st = Math.max(1, Math.round(R / 6));
+    for (let y = Math.round(p.y) - R; y <= p.y + R; y += st) for (let x = Math.round(p.x) - R; x <= p.x + R; x += st) {
+      if (x < 0 || y < 0 || x >= W || y >= H) continue;
+      const i = (y * W + x) * 4; s += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]; n++;
+    }
+    return n ? s / n : 0;
+  };
+  return photoQuality(base, lum, W);
+}
+const LV_TEXT = ['合格', '注意', '不合格'];
+function renderQuality() {
+  const q = state.quality; if (!q) return;
+  $('#quality').innerHTML = q.items.map((i) => `<li class="lv${i.level}"><span>${i.label}</span><b>${i.value} · ${LV_TEXT[i.level]}</b>${i.level ? `<small>${i.tip}</small>` : ''}</li>`).join('');
 }
 
 // ---------- L2 设计 ----------
@@ -97,7 +121,7 @@ function applyTemplate(key) {
   const tpl = TEMPLATES[key];
   state.design = {};
   for (const s of SIDES) { const r = autoDesign(state.base, s, tpl); state.design[s] = r.d; state.params = r.params; }
-  if (state.mirror) symmetrize('imgLeft');
+  symmetrize('imgLeft');
   syncControls(); refreshChips(); render(); updateMeasure();
 }
 
@@ -109,7 +133,12 @@ function constrainAll(sides = SIDES) {
 function symmetrize(from) {
   const F = frameFrom(state.base);
   const to = from === 'imgLeft' ? 'imgRight' : 'imgLeft';
-  for (const k of ['H', 'D', 'S', 'T']) state.design[to][k] = F.mirror(state.design[from][k]);
+  const keys = [];
+  if (state.mirror) keys.push('H', 'Hu', 'D', 'T');
+  if (state.mirrorSpine) keys.push('S');
+  if (!keys.length) return [];
+  for (const k of keys) state.design[to][k] = F.mirror(state.design[from][k]);
+  if (state.mirrorSpine) state.design[to].off = state.design[from].off || 0;
   return constrainAll([to]);
 }
 /** 眉尾对齐尾向线：两侧眉尾各自滑到本侧"鼻翼外缘—外眼角延长线"上，高度不变（文档：左右各自对应） */
@@ -179,6 +208,31 @@ function haloLine(c, pts, frac, color, w, u, dash) {
   c.strokeStyle = color; c.lineWidth = w; partialLine(c, pts, frac);
   c.restore();
 }
+/** 渐细线（02 版：中间粗、两端细）。按全长定粗细，展开动画时形状不变 */
+function taperPoly(pts, frac, w) {
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + dist(pts[i - 1], pts[i]));
+  const total = cum[cum.length - 1] || 1, end = total * clamp01(frac);
+  const P = [], Wd = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (cum[i] <= end) { P.push(pts[i]); Wd.push(cum[i] / total); continue; }
+    const d = cum[i] - cum[i - 1] || 1; P.push(lerpP(pts[i - 1], pts[i], (end - cum[i - 1]) / d)); Wd.push(end / total); break;
+  }
+  if (P.length < 2) return null;
+  const L = [], Rr = [];
+  for (let i = 0; i < P.length; i++) {
+    const a = P[Math.max(0, i - 1)], b = P[Math.min(P.length - 1, i + 1)];
+    const t = norm(sub(b, a)), n = { x: -t.y, y: t.x };
+    const hw = (w / 2) * (0.18 + 0.82 * Math.pow(Math.sin(Math.PI * Wd[i]), 0.7));
+    L.push(add(P[i], mul(n, hw))); Rr.push(add(P[i], mul(n, -hw)));
+  }
+  return [...L, ...Rr.reverse()];
+}
+function taperLine(c, pts, frac, color, w, u, halo = true) {
+  const fill = (poly, col) => { c.beginPath(); poly.forEach((q, i) => (i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y))); c.closePath(); c.fillStyle = col; c.fill(); };
+  if (halo) { const h = taperPoly(pts, frac, w + 1.4 * u); if (h) fill(h, 'rgba(255,250,235,.5)'); }
+  const p = taperPoly(pts, frac, w); if (p) fill(p, color);
+}
 function dotAt(c, p, r, fill, u, opts = {}) {
   if (r <= 0) return;
   c.beginPath(); c.arc(p.x, p.y, r, 0, Math.PI * 2);
@@ -202,7 +256,7 @@ function drawOverlay(c, G, F, o, u) {
   const ext = (A, B, t) => add(A, mul(sub(B, A), t));
   // 9. 比例线
   if (L.lines && P.s9 > 0) {
-    const p = P.s9, w = 1.1 * u;
+    const p = P.s9, w = 0.8 * u;
     const lipV = F.toLocal(base.lip).v;
     haloLine(c, [F.toImage({ u: 0, v: lipV - F.scale * 0.05 }), add(base.O, mul(F.ey, F.scale * 0.95))], p, COL.line, w, u);
     haloLine(c, [add(base.O, mul(F.ex, -F.scale * 0.72)), add(base.O, mul(F.ex, F.scale * 0.72))], p, COL.line, w, u);
@@ -238,32 +292,41 @@ function drawOverlay(c, G, F, o, u) {
     const g = G[s];
     // 10. 绿色下缘
     if (L.lower && P.s10 > 0) {
-      haloLine(c, g.lower, P.s10, COL.lower, 2 * u, u);
+      taperLine(c, g.lower, P.s10, COL.lower, 1.7 * u, u);
       dotAt(c, g.H, 4.5 * u * easeBack(clamp01(P.s10 * 3)), COL.lower, u);
       if (P.s10 >= 1) dotAt(c, g.T, 4.5 * u, COL.lower, u, { hollow: true });
     }
     // 11. 眉峰与上轮廓
     if (L.upper && P.s11 > 0) {
       dotAt(c, g.D, 4.5 * u * easeBack(clamp01(P.s11 * 2.5)), COL.D, u);
-      haloLine(c, g.upper, P.s11, COL.upper, 1.6 * u, u);
+      taperLine(c, [g.Htop, ...g.upper.slice(1)], P.s11, COL.upper, 1.4 * u, u);
+      if (P.s11 >= 1) dotAt(c, g.Hu, 3.2 * u, COL.upper, u);
     }
     // 12. 眉脊（高潮：脉冲光晕）
     if (L.spine && P.s12 > 0) {
       const pulse = P.s12 < 1 ? 1 + 0.6 * Math.sin(P.s12 * Math.PI) : 1;
-      c.save(); c.globalAlpha = 0.25; haloLine(c, g.spine, P.s12, COL.spine, Math.max(4 * u, g.spineWidth * 0.8) * pulse, u); c.restore();
-      haloLine(c, g.spine, P.s12, COL.spine, Math.max(2.6 * u, g.spineWidth * 0.3), u);
+      c.save(); c.globalAlpha = 0.2; taperLine(c, g.spine, P.s12, COL.spine, Math.max(3 * u, g.spineWidth * 0.6) * pulse, u, false); c.restore();
+      taperLine(c, g.spine, P.s12, COL.spine, Math.max(1.8 * u, g.spineWidth * 0.18), u);
       dotAt(c, g.S, 4.5 * u * easeBack(clamp01(P.s12 * 2.5)), COL.spine, u);
     }
     // 13. 两轴
     if (L.axes && P.s13 > 0) {
-      if (g.peakAxis) { haloLine(c, [g.T, g.peakAxis.pt], P.s13, COL.peakAxis, 1.3 * u, u); if (P.s13 >= 1) dotAt(c, g.peakAxis.pt, 4 * u, COL.peakAxis, u); }
-      if (g.spineAxis) { haloLine(c, [g.T, g.spineAxis.pt], P.s13, COL.spine, 1.3 * u, u, [6, 4]); if (P.s13 >= 1) dotAt(c, g.spineAxis.pt, 4 * u, COL.spine, u, { hollow: true }); }
+      if (g.peakAxis) { haloLine(c, [g.T, g.peakAxis.pt], P.s13, COL.peakAxis, 0.9 * u, u); if (P.s13 >= 1) dotAt(c, g.peakAxis.pt, 4 * u, COL.peakAxis, u); }
+      if (g.spineAxis) { haloLine(c, [g.T, g.spineAxis.pt], P.s13, COL.spine, 0.9 * u, u, [6, 4]); if (P.s13 >= 1) dotAt(c, g.spineAxis.pt, 4 * u, COL.spine, u, { hollow: true }); }
+    }
+    // 轮廓刻度 1–6（02 版第 15 页）
+    if (L.ticks && P.s11 >= 1 && o.ticks !== false) {
+      for (const t of contourTicks(g)) {
+        const top = add(t.up, mul(g.nUp, 2.5 * u)), bot = t.low;
+        haloLine(c, [bot, top], 1, 'rgba(120,90,20,.75)', 0.7 * u, u, [2, 2]);
+        if (lab) { c.save(); c.font = `${10 * u}px sans-serif`; c.textAlign = 'center'; c.fillStyle = '#8a6410'; const q = add(t.up, mul(g.nUp, 9 * u)); c.fillText(String(t.n), q.x, q.y); c.restore(); }
+      }
     }
   }
   if (lab) {
     const g = G.imgLeft;
     if (L.lower && P.s10 >= 1) { label(c, g.H, 'A 眉头', COL.lower, u, 6, 16); label(c, g.T, 'B 眉尾', COL.lower, u, -46, 16); }
-    if (L.upper && P.s11 >= 1) label(c, g.D, 'D 眉峰', COL.D, u, -18, -10);
+    if (L.upper && P.s11 >= 1) { label(c, g.D, 'D 眉峰', COL.D, u, -18, -10); label(c, g.Hu, '上眉头', COL.upper, u, -40, -6); }
     if (L.spine && P.s12 >= 1) label(c, g.S, '脊点', COL.spine, u, 8, 4);
     if (L.axes && P.s13 >= 1) {
       if (g.peakAxis) label(c, g.peakAxis.pt, '2 峰轴', '#0284c7', u, 8, -6);
@@ -272,14 +335,21 @@ function drawOverlay(c, G, F, o, u) {
   }
 }
 
-const HANDLE_STYLE = { H: [COL.lower, false], T: [COL.lower, true], D: [COL.D, false], S: [COL.spine, false] };
+// 拖动点：H 眉头 / Hu 上眉头（半固定，小点）/ D 眉峰 / S 脊点 / T 眉尾 / Hm 脊线起点（拖动 = 脊线高低）
+const HANDLE_STYLE = { H: [COL.lower, false, 7], Hu: [COL.upper, false, 5.5], D: [COL.D, false, 7], S: [COL.spine, false, 7], T: [COL.lower, true, 7.5], Hm: [COL.spine, true, 5] };
+const HANDLE_KEYS = ['H', 'Hu', 'Hm', 'D', 'S', 'T'];
+const HANDLE_NAME = { H: '眉头', Hu: '上眉头', Hm: '脊线起点', D: '眉峰', S: '脊点', T: '眉尾' };
+const handlePt = (g, k) => (k === 'Hm' ? g.Hmid : g[k]);
 function drawHandles(c, G, u, alpha = 1) {
   c.save(); c.globalAlpha = alpha;
-  for (const s of SIDES) for (const k of ['H', 'D', 'S', 'T']) {
-    const [col, hollow] = HANDLE_STYLE[k];
-    const p = G[s][k];
-    if (hollow) { dotAt(c, p, 8 * u, col, u, { hollow: true }); c.lineWidth = 3 * u; c.strokeStyle = col; c.beginPath(); c.arc(p.x, p.y, 8 * u, 0, Math.PI * 2); c.stroke(); }
-    else dotAt(c, p, 7.5 * u, col, u);
+  for (const s of SIDES) for (const k of HANDLE_KEYS) {
+    const [col, hollow, r] = HANDLE_STYLE[k];
+    const p = handlePt(G[s], k);
+    if (state.sel && state.sel.side === s && state.sel.key === k && alpha >= 1) {
+      c.beginPath(); c.arc(p.x, p.y, (r + 5) * u, 0, Math.PI * 2); c.lineWidth = 1.6 * u; c.strokeStyle = '#e0a82e'; c.setLineDash([3 * u, 2 * u]); c.stroke(); c.setLineDash([]);
+    }
+    if (hollow) { dotAt(c, p, r * u, col, u, { hollow: true }); c.lineWidth = 2.4 * u; c.strokeStyle = col; c.beginPath(); c.arc(p.x, p.y, r * u, 0, Math.PI * 2); c.stroke(); }
+    else dotAt(c, p, r * u, col, u);
   }
   c.restore();
 }
@@ -334,6 +404,10 @@ function renderScene(target, o) {
   drawOverlay(c, G, F, o, u);
   if (o.handles && o.layers.handles) drawHandles(c, G, u, o.handlesAlpha ?? 1);
   if (o.calib) drawCalib(c, u);
+  if (o.outline) for (const sd of SIDES) {
+    c.beginPath(); G[sd].outline.forEach((q, i) => (i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y))); c.closePath();
+    c.lineWidth = 1.2 * u; c.strokeStyle = 'rgba(224,168,46,.95)'; c.stroke();
+  }
   c.setTransform(1, 0, 0, 1, 0, 0);
   const U = o.unit;
   if (o.compare) {
@@ -589,7 +663,7 @@ cv.addEventListener('pointerdown', (e) => {
     for (const [key, side, pt] of calibPoints()) consider(dist(p, pt), { type: 'calib', key, side, from: { ...pt } });
   }
   if (!best && !state.lockL2 && state.layers.handles) {
-    for (const s of SIDES) for (const key of ['H', 'D', 'S', 'T']) consider(dist(p, state.vp.G[s][key]), { type: 'point', side: s, key });
+    for (const s of SIDES) for (const key of HANDLE_KEYS) consider(dist(p, handlePt(state.vp.G[s], key)) * (key === 'Hu' || key === 'Hm' ? 1.15 : 1), { type: 'point', side: s, key, last: p });
   }
   if (!best && state.compare) {
     const { vp } = state.vp;
@@ -598,6 +672,7 @@ cv.addEventListener('pointerdown', (e) => {
   if (!best && !state.lockL2) for (const s of SIDES) if (pointInPoly(p, state.vp.G[s].outline)) best = { type: 'body', side: s, last: p };
   if (!best) return;
   state.drag = { ...best, logs: [] };
+  if (best.type === 'point') { state.sel = { side: best.side, key: best.key }; renderSel(); }
   state.lockedVp = state.vp.vp;
   if ((best.type === 'point' || best.type === 'body') && state.fadeDrag) state.hairAlpha = 0.15;
   cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing';
@@ -609,14 +684,28 @@ cv.addEventListener('pointermove', (e) => {
   else if (dr.type === 'calib') {
     if (dr.side) state.base.sides[dr.side][dr.key] = p; else state.base[dr.key] = p;
   } else {
-    const d = state.design[dr.side];
-    if (dr.type === 'point') d[dr.key] = p;
-    else { const dx = p.x - dr.last.x, dy = p.y - dr.last.y; for (const k of ['H', 'D', 'S', 'T']) d[k] = { x: d[k].x + dx, y: d[k].y + dy }; dr.last = p; }
-    dr.logs.push(...constrainAll([dr.side]));
-    if (state.mirror) dr.logs.push(...symmetrize(dr.side));
+    const dx = p.x - dr.last.x, dy = p.y - dr.last.y; dr.last = p;
+    if (dr.type === 'point') movePoint(dr.side, dr.key, { x: dx, y: dy }, dr.logs);
+    else { const d = state.design[dr.side]; for (const k of KEYS) d[k] = { x: d[k].x + dx, y: d[k].y + dy }; dr.logs.push(...constrainAll([dr.side]), ...symmetrize(dr.side)); }
   }
   scheduleRender(); updateMeasure();
 });
+/** 移动一个点（图像坐标增量）。眉头带动上眉头；眉峰可绑定脊点；Hm = 脊线起点只改高低 off */
+function movePoint(side, key, dv, logs = []) {
+  const d = state.design[side];
+  const shift = (k) => { d[k] = add(d[k], dv); };
+  if (key === 'Hm') {
+    const g = buildBrow(state.base, frameFrom(state.base), side, d, state.params);
+    d.off = (d.off || 0) + dot(dv, g.nUp);
+  } else {
+    shift(key);
+    if (key === 'H') shift('Hu');
+    if (key === 'D' && state.bindDS) shift('S');
+    if (key === 'S' && state.bindDS) shift('D');
+  }
+  logs.push(...constrainAll([side]), ...symmetrize(side));
+  return logs;
+}
 const endDrag = () => {
   const dr = state.drag; if (!dr) return;
   state.drag = null; state.lockedVp = null; cv.style.cursor = 'grab';
@@ -680,22 +769,66 @@ function refreshChips() {
     return `<button data-d="${d}" class="lv${lv}">${d}${lv ? '·' + Archive.LEVELS[lv] : ''}</button>`;
   }).join('');
 }
+function setRange(id, v) { const el = $(id); el.value = v; showVal(el); }
+function showVal(el) {
+  const o = el.parentElement.querySelector('output'); if (!o) return;
+  const sc = Number(el.dataset.scale || 1); o.textContent = sc === 1 ? el.value : (Number(el.value) / sc).toFixed(1);
+}
+/** 每个滑杆两侧加 − / ＋（02 版：所有参数可精细调节），长按连续调整 */
+function addSteppers() {
+  for (const el of $$('.row > input[type=range]')) {
+    const wrap = document.createElement('span'); wrap.className = 'stepper';
+    el.replaceWith(wrap);
+    const mk = (t, dir) => {
+      const b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.className = 'step'; b.dataset.dir = dir;
+      let timer = null, rep = null;
+      const once = () => { const st = Number(el.step) || 1; el.value = Number(el.value) + dir * st; el.dispatchEvent(new Event('input', { bubbles: true })); };
+      const stop = () => { clearTimeout(timer); clearInterval(rep); timer = rep = null; };
+      b.addEventListener('pointerdown', (e) => { e.preventDefault(); once(); timer = setTimeout(() => { rep = setInterval(once, 70); }, 380); });
+      for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, stop);
+      return b;
+    };
+    const out = document.createElement('output');
+    wrap.append(mk('−', -1), el, mk('＋', 1), out);
+    el.addEventListener('input', () => showVal(el));
+    showVal(el);
+  }
+}
+function syncSideParams() {
+  if (!state.design) return;
+  const s = state.sel.side, F = frameFrom(state.base), d = state.design[s];
+  const hu = dot(sub(d.Hu, d.H), F.ey) * state.base.mmPerPx;
+  setRange('#pHeadUp', Math.round(hu * 10));
+  const hh = dot(sub(d.Hu, d.H), F.ey) || 1;
+  setRange('#pSpineOff', Math.round(((d.off || 0) / hh) * 100));
+}
+function renderSel() {
+  const { side, key } = state.sel;
+  $('#selName').textContent = `已选：${SIDE_NAME[side]} · ${HANDLE_NAME[key]}`;
+  $('#selSide').innerHTML = SIDES.map((s) => `<button data-s="${s}" class="${s === side ? 'on' : ''}">${SIDE_NAME[s]}</button>`).join('')
+    + HANDLE_KEYS.map((k) => `<button data-k="${k}" class="${k === key ? 'on' : ''}">${HANDLE_NAME[k]}</button>`).join('');
+  $$('.side-name').forEach((e) => { e.textContent = SIDE_NAME[side]; });
+  syncSideParams();
+}
 function syncControls() {
   if (state.params) {
-    $('#pHead').value = Math.round(state.params.head * 100);
-    $('#pSpine').value = Math.round(state.params.spine * 100);
-    $('#pLower').value = Math.round(state.params.lowerArc * 100);
-    $('#pSharp').value = Math.round(state.params.sharp * 100);
+    setRange('#pSpine', Math.round(state.params.spine * 100));
+    setRange('#pLower', Math.round(state.params.lowerArc * 100));
+    setRange('#pSharp', Math.round(state.params.sharp * 100));
   }
-  $('#sDensity').value = Math.round(state.style.density * 100);
-  $('#sLength').value = Math.round(state.style.length * 100);
-  $('#sWidth').value = Math.round(state.style.width * 100);
-  $('#sCurl').value = Math.round(state.style.curl * 100);
+  setRange('#sCount', Math.round(state.style.count || 0));
+  setRange('#sLength', Math.round(state.style.length * 100));
+  setRange('#sWidth', Math.round(state.style.width * 100));
+  setRange('#sCurl', Math.round(state.style.curl * 100));
   $('#color').value = state.color;
-  $('#opacity').value = Math.round(state.opacity * 100);
-  $('#soft').value = Math.round(state.soft * 100);
+  setRange('#opacity', Math.round(state.opacity * 100));
+  setRange('#soft', Math.round(state.soft * 100));
   $('#lockL2').checked = state.lockL2;
   $('#mirror').checked = state.mirror;
+  $('#mirrorSpine').checked = state.mirrorSpine;
+  $('#bindDS').checked = state.bindDS;
+  $('#ticksOn').checked = !!state.layers.ticks;
+  syncSideParams();
   $('#l2Controls').classList.toggle('locked', state.lockL2);
   $$('#colors button').forEach((b) => b.classList.toggle('on', b.dataset.c === state.color));
   $('#layerList').innerHTML = LAYERS.map(([k, n]) => `<label class="chk block"><input type="checkbox" data-layer="${k}" ${state.layers[k] ? 'checked' : ''}/> ${n}</label>`).join('');
@@ -714,7 +847,16 @@ function setTab(t) {
   $$('.tab').forEach((d) => { d.hidden = d.dataset.tab !== t; });
 }
 
-function onSlider(id, fn) { $(id).addEventListener('input', (e) => { fn(Number(e.target.value) / 100); render(); updateMeasure(); }); }
+function onSlider(id, fn) { $(id).addEventListener('input', (e) => { fn(Number(e.target.value) / Number(e.target.dataset.scale || 100)); render(); updateMeasure(); }); }
+const NUDGE = { up: [0, 1], down: [0, -1], left: [-1, 0], right: [1, 0] };
+function nudge(dir) {
+  if (!state.design || state.lockL2) return;
+  const F = frameFrom(state.base), st = 0.2 / state.base.mmPerPx, [a, b] = NUDGE[dir];
+  const dv = add(mul(F.ex, a * st), mul(F.ey, b * st));
+  const logs = movePoint(state.sel.side, state.sel.key, dv);
+  if (logs.length) pushConstraintLogs(logs);
+  render(); updateMeasure(); syncSideParams();
+}
 function bindControls() {
   $('#colors').innerHTML = PIGMENTS.map(([n, c]) => `<button title="${n}" data-c="${c}" style="background:${c}"></button>`).join('');
   $('#tabs').addEventListener('click', (e) => { const t = e.target.dataset.tab; if (t) setTab(t); });
@@ -728,10 +870,31 @@ function bindControls() {
   // L2
   $('#tplList').addEventListener('click', (e) => { const k = e.target.closest('button')?.dataset.k; if (k && state.base && !state.lockL2) applyTemplate(k); });
   $('#lockL2').addEventListener('change', (e) => { state.lockL2 = e.target.checked; syncControls(); render(); });
-  $('#mirror').addEventListener('change', (e) => { state.mirror = e.target.checked; if (state.mirror && state.design) { symmetrize('imgLeft'); render(); updateMeasure(); } });
+  const relink = () => { if (state.design) { symmetrize(state.sel.side); render(); updateMeasure(); syncSideParams(); } };
+  $('#mirror').addEventListener('change', (e) => { state.mirror = e.target.checked; relink(); });
+  $('#mirrorSpine').addEventListener('change', (e) => { state.mirrorSpine = e.target.checked; relink(); });
+  $('#bindDS').addEventListener('change', (e) => { state.bindDS = e.target.checked; });
+  $('#ticksOn').addEventListener('change', (e) => { state.layers.ticks = e.target.checked; syncControls(); render(); });
+  $('#nudge').addEventListener('click', (e) => { const n = e.target.dataset.n; if (n) nudge(n); });
+  $('#selSide').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.s) state.sel.side = b.dataset.s; if (b.dataset.k) state.sel.key = b.dataset.k;
+    renderSel(); render();
+  });
+  const sideEdit = (fn) => (v) => {
+    if (!state.design || state.lockL2) return;
+    const s = state.sel.side, F = frameFrom(state.base), d = state.design[s];
+    fn(d, F, v);
+    pushConstraintLogs([...constrainAll([s]), ...symmetrize(s)].map((x) => x));
+  };
+  onSlider('#pHeadUp', sideEdit((d, F, mm) => {
+    const h = F.toLocal(d.H), r = F.toLocal(d.Hu);
+    d.Hu = F.toImage({ u: r.u, v: h.v + mm / state.base.mmPerPx });
+  }));
+  onSlider('#pSpineOff', sideEdit((d, F, pct) => { d.off = pct * dot(sub(d.Hu, d.H), F.ey); }));
   $('#calibrate').addEventListener('change', (e) => { state.calibrate = e.target.checked; render(); });
   const P = (key) => (v) => { state.params[key] = v; constrainAll(); };
-  onSlider('#pHead', P('head')); onSlider('#pSpine', P('spine')); onSlider('#pLower', P('lowerArc')); onSlider('#pSharp', P('sharp'));
+  onSlider('#pSpine', P('spine')); onSlider('#pLower', P('lowerArc')); onSlider('#pSharp', P('sharp'));
   $('#snapTail').addEventListener('click', () => { if (state.design && !state.lockL2) snapTails(); });
   $('#reset').addEventListener('click', () => { state.base = cloneBase(state.baseAuto); state.calibLog = []; renderLogs(); applyTemplate(state.tplKey || 'standard'); });
   $('#saveTpl').addEventListener('click', () => {
@@ -747,16 +910,16 @@ function bindControls() {
     const t = loadMyTemplates().find((x) => String(x.id) === e.target.closest('button')?.dataset.id);
     if (!t || !state.base) return;
     if (!state.lockL2) { state.design = fromNorm(state.base, t.norm); state.params = { ...t.params }; constrainAll(); }
-    Object.assign(state, { styleKey: t.styleKey, style: { ...t.style }, color: t.color, opacity: t.opacity, soft: t.soft, myTplId: t.id, tplKey: null });
+    Object.assign(state, { styleKey: t.styleKey, style: normalizeStyle(t.style), color: t.color, opacity: t.opacity, soft: t.soft, myTplId: t.id, tplKey: null });
     syncControls(); refreshChips(); render(); updateMeasure();
   });
   // L3
   $('#styleList').addEventListener('click', (e) => {
     const k = e.target.closest('button')?.dataset.k; if (!k) return;
-    state.styleKey = k; state.style = { ...STYLES[k] }; syncControls(); refreshChips(); render();
+    state.styleKey = k; state.style = normalizeStyle(STYLES[k]); syncControls(); refreshChips(); render();
   });
   const S = (key) => (v) => { state.style[key] = v; };
-  onSlider('#sDensity', S('density')); onSlider('#sLength', S('length')); onSlider('#sWidth', S('width')); onSlider('#sCurl', S('curl'));
+  onSlider('#sCount', (v) => { state.style.count = Math.round(v); if (v > 0) state.style.hair = Math.max(state.style.hair || 0, 0.8); }); onSlider('#sLength', S('length')); onSlider('#sWidth', S('width')); onSlider('#sCurl', S('curl'));
   $('#colors').addEventListener('click', (e) => { const c = e.target.dataset.c; if (c) { state.color = c; syncControls(); render(); } });
   $('#color').addEventListener('input', (e) => { state.color = e.target.value; syncControls(); render(); });
   onSlider('#opacity', (v) => { state.opacity = v; }); onSlider('#soft', (v) => { state.soft = v; });
@@ -798,9 +961,9 @@ function snapshot(type, note) {
   const m = state.lastMeasure || measure(state.base, state.design, state.params);
   return {
     date: new Date().toISOString(), type, note, operator: $('#fOperator').value.trim(),
-    L1: { base: cloneBase(state.base), calibrated: state.calibLog.length > 0, calibLog: state.calibLog.slice(), mirror: state.mirror },
+    L1: { base: cloneBase(state.base), calibrated: state.calibLog.length > 0, calibLog: state.calibLog.slice(), mirror: state.mirror, mirrorSpine: state.mirrorSpine, quality: state.quality?.items.map(({ key, level, value }) => ({ key, level, value })) },
     L2: {
-      tplKey: state.tplKey, params: { ...state.params }, sides: cloneDesign(state.design), norm: toNorm(state.base, state.design),
+      tplKey: state.tplKey, params: { ...state.params }, sides: cloneDesign(state.design, state.base), norm: toNorm(state.base, state.design),
       axes: { peakAxisDiffMm: m.peakAxisDiff, spineAxisDiffMm: m.spineAxisDiff }, metrics: m, constraintLog: state.constraintLog.slice(),
     },
     L3: { styleKey: state.styleKey, styleVersion: STYLES[state.styleKey]?.version, style: { ...state.style }, color: state.color, opacity: state.opacity, soft: state.soft },
@@ -808,11 +971,11 @@ function snapshot(type, note) {
 }
 /** 还原档案版本。sameImage=true：同一张原图，四点与基准按原坐标还原；false：新照片，按骨相比例换算 */
 function restoreVersion(v, sameImage) {
-  if (sameImage) { state.base = cloneBase(v.L1.base); state.design = cloneDesign(v.L2.sides); state.calibLog = v.L1.calibLog?.slice() || []; }
+  if (sameImage) { state.base = cloneBase(v.L1.base); if (!state.base.nose) state.base.nose = cloneBase(state.baseAuto).nose; state.design = cloneDesign(v.L2.sides, state.base); state.calibLog = v.L1.calibLog?.slice() || []; }
   else state.design = fromNorm(state.base, v.L2.norm);
-  state.params = { ...v.L2.params }; state.tplKey = v.L2.tplKey; state.mirror = v.L1.mirror ?? true;
-  Object.assign(state, { styleKey: v.L3.styleKey, style: { ...v.L3.style }, color: v.L3.color, opacity: v.L3.opacity, soft: v.L3.soft });
-  if (!sameImage) constrainAll();
+  state.params = { ...v.L2.params }; state.tplKey = v.L2.tplKey; state.mirror = v.L1.mirror ?? true; state.mirrorSpine = v.L1.mirrorSpine ?? state.mirror;
+  Object.assign(state, { styleKey: v.L3.styleKey, style: normalizeStyle(v.L3.style), color: v.L3.color, opacity: v.L3.opacity, soft: v.L3.soft });
+  constrainAll(); // 01 版存档没有上眉头，这里按默认值补齐
   syncControls(); refreshChips(); renderLogs(); render(); updateMeasure();
 }
 function formData() {
@@ -933,18 +1096,108 @@ function enterRefill(id) {
   syncControls(); updateRecBanner(); render(); setTab('l3');
 }
 
+// ---------- 页面：启动页 / 风格库 / 拍摄示范 ----------
+function setPage(pg) {
+  state.page = pg;
+  $$('#pageSeg button').forEach((b) => b.classList.toggle('on', b.dataset.page === pg));
+  $$('.page').forEach((e) => { e.hidden = e.id !== pg; });
+  if (pg === 'library') renderLibrary();
+  if (pg === 'demo') renderDemo();
+  if (pg === 'studio') render();
+  window.scrollTo(0, 0);
+}
+/** 临时换掉设计 / 风格，渲染一张小预览，然后还原 */
+function preview(c, { tplKey, styleKey }, o = {}) {
+  const keep = { design: state.design, params: state.params, style: state.style, styleKey: state.styleKey };
+  try {
+    if (tplKey) {
+      state.design = {};
+      for (const s of SIDES) { const r = autoDesign(state.base, s, TEMPLATES[tplKey]); state.design[s] = r.d; state.params = r.params; }
+      const F = frameFrom(state.base);
+      for (const k of ['H', 'Hu', 'D', 'S', 'T']) state.design.imgRight[k] = F.mirror(state.design.imgLeft[k]);
+      constrainAll(['imgRight']);
+    }
+    if (styleKey) state.style = normalizeStyle(STYLES[styleKey]);
+    const vp = computeViewport('brow');
+    renderScene(c, { vp, k: 480 / vp.w, prog: FULL, layers: MODE_LAYERS.client, handles: false, hairAlpha: 1, unit: 480 / 220, outline: !!tplKey && !styleKey || o.outline });
+    return { design: state.design, params: state.params };
+  } finally { Object.assign(state, keep); }
+}
+const lib = { tpl: null, style: null };
+function renderLibrary() {
+  if (!state.design) { $('#libTpl').innerHTML = '<p class="hint">请先在设计台打开一张照片</p>'; return; }
+  lib.tpl = lib.tpl || state.tplKey || 'standard'; lib.style = lib.style || state.styleKey;
+  const card = (kind, k, name, sub) => `<button class="lib-card ${(kind === 'tpl' ? lib.tpl : lib.style) === k ? 'on' : ''}" data-${kind}="${k}"><canvas></canvas><b>${name}</b><small>${sub}</small></button>`;
+  $('#libTpl').innerHTML = Object.entries(TEMPLATES).map(([k, t]) => card('tpl', k, t.name, t.face)).join('');
+  $('#libStyle').innerHTML = Object.entries(STYLES).map(([k, t]) => card('style', k, t.name, `${t.tag}${t.count ? ' · ' + t.count + ' 根' : ''}`)).join('');
+  const st = lib.style;
+  $$('#libTpl .lib-card').forEach((b) => preview(b.querySelector('canvas'), { tplKey: b.dataset.tpl, styleKey: st }, { outline: true }));
+  $$('#libStyle .lib-card').forEach((b) => preview(b.querySelector('canvas'), { tplKey: lib.tpl, styleKey: b.dataset.style }));
+  $('#libPick').textContent = `已选：${TEMPLATES[lib.tpl].name} + ${STYLES[lib.style].name}`;
+}
+function bindPages() {
+  $('#pageSeg').addEventListener('click', (e) => { const pg = e.target.dataset.page; if (pg) setPage(pg); });
+  $('#toDemo').addEventListener('click', (e) => { e.preventDefault(); setPage('demo'); });
+  $('#libTpl').addEventListener('click', (e) => { const k = e.target.closest('button')?.dataset.tpl; if (k) { lib.tpl = k; renderLibrary(); } });
+  $('#libStyle').addEventListener('click', (e) => { const k = e.target.closest('button')?.dataset.style; if (k) { lib.style = k; renderLibrary(); } });
+  $('#libUse').addEventListener('click', () => {
+    if (!state.design) return;
+    if (!state.lockL2) applyTemplate(lib.tpl);
+    state.styleKey = lib.style; state.style = normalizeStyle(STYLES[lib.style]);
+    syncControls(); refreshChips(); setPage('studio'); setTab('l2');
+  });
+  $('#enterApp').addEventListener('click', () => { $('#splash').hidden = true; render(); });
+  $('#enterDemo').addEventListener('click', () => { $('#splash').hidden = true; setPage('demo'); });
+  $('#demoUpload').addEventListener('change', async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    setPage('studio'); setTab('photo');
+    $$('#thumbs img').forEach((i) => i.classList.remove('on'));
+    state.recordId = null; state.refillMode = false; updateRecBanner();
+    const url = URL.createObjectURL(f); await openPhoto(url); URL.revokeObjectURL(url); e.target.value = '';
+  });
+}
+let demoCache = null;
+async function renderDemo() {
+  const c = $('#demoCv');
+  if (!landmarker || !state.gallery) return;
+  if (!demoCache) {
+    const img = await loadImage(`samples/${state.gallery[0].file}`);
+    const res = landmarker.detect(img);
+    demoCache = { img, base: res.faceLandmarks?.length ? detectBase(res.faceLandmarks[0].map((p) => ({ x: p.x * img.width, y: p.y * img.height }))) : null };
+  }
+  const { img, base } = demoCache;
+  c.width = img.width; c.height = img.height;
+  const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+  if (!base) return;
+  const F = frameFrom(base), u = img.width / 420, L = base.sides.imgLeft, Rt = base.sides.imgRight;
+  const gold = '#e0a82e';
+  haloLine(x, [add(L.outer, mul(F.ex, -F.scale * 0.35)), add(Rt.outer, mul(F.ex, F.scale * 0.35))], 1, gold, 1.4 * u, u, [6, 4]);
+  haloLine(x, [F.toImage({ u: 0, v: F.toLocal(base.lip).v - F.scale * 0.25 }), add(base.O, mul(F.ey, F.scale * 0.9))], 1, gold, 1.4 * u, u, [6, 4]);
+  const pts = [...L.natUpper, ...Rt.natUpper, ...L.natLower, ...Rt.natLower];
+  const x0 = Math.min(...pts.map((p) => p.x)), x1 = Math.max(...pts.map((p) => p.x)), y0 = Math.min(...pts.map((p) => p.y)), y1 = Math.max(...pts.map((p) => p.y));
+  const pad = F.scale * 0.08;
+  x.save(); x.strokeStyle = '#fff'; x.lineWidth = 1.6 * u; x.setLineDash([4 * u, 3 * u]); x.strokeRect(x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad); x.restore();
+  label(x, add(Rt.outer, mul(F.ex, F.scale * 0.05)), '① 双眼水平', '#7a5a00', u, 0, -6);
+  label(x, add(base.O, mul(F.ey, F.scale * 0.8)), '② 鼻尖居中', '#7a5a00', u, 6, 0);
+  label(x, { x: x0 - pad, y: y0 - pad }, '③ 眉毛完整露出', '#7a5a00', u, 0, -8);
+  label(x, base.lip, '④ 表情自然', '#7a5a00', u, 10, 6);
+}
+
 // ---------- 启动 ----------
 window.__brow = {
   state, openPhoto, applyTemplate, render, playAnim, stopAnim, recordVideo, saveArchive, renderRecords, makeCompare,
-  setMode, setTab, snapTails, Archive, CANVAS_FILTER_OK, ready: null,
+  setMode, setTab, setPage, snapTails, nudge, movePoint, Archive, CANVAS_FILTER_OK, ready: null,
 };
 window.__brow.ready = (async () => {
-  bindControls(); refreshChips(); syncControls(); renderLogs();
+  addSteppers(); bindControls(); bindPages(); refreshChips(); syncControls(); renderLogs(); renderSel();
+  if (new URLSearchParams(location.search).has('nosplash')) $('#splash').hidden = true;
   if (window.innerWidth < 900) { state.view = 'brow'; $$('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === 'brow')); }
-  const list = await loadGallery();
+  const list = await loadGallery(); state.gallery = list;
   renderRecords().catch(() => {});
   await initModel();
   setStatus('模型就绪：选择示例照片或上传客人照片');
+  $('#splashLoad').textContent = 'AI 模型已就绪';
   $('#thumbs img')?.classList.add('on');
   await openPhoto(`samples/${list[0].file}`);
-})().catch((err) => { console.error(err); setStatus('加载失败：' + err.message); });
+  renderSel();
+})().catch((err) => { console.error(err); setStatus('加载失败：' + err.message); $('#splashLoad').textContent = '加载失败：' + err.message; });

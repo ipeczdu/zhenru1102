@@ -1,82 +1,92 @@
 [
  {
-  "id": "01",
   "file": "face01.jpg",
-  "person": "Christina Koch",
-  "source": "https://commons.wikimedia.org/wiki/File:Jsc2023e0016435_alt.jpg",
+  "person": "Katherine Tai 戴琪",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Katherine_Tai,_official_portrait.jpg",
   "license": "Public domain",
-  "author": "Josh Valcarcel"
+  "author": "Stephanie Chasez",
+  "id": "01"
  },
  {
-  "id": "02",
   "file": "face02.jpg",
-  "person": "Jessica Meir",
-  "source": "https://commons.wikimedia.org/wiki/File:Jessica_Meir_(portrait_crop).jpg",
+  "person": "Grace Meng 孟昭文",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Grace_Meng_Official_Congressional_Photo.jpg",
   "license": "Public domain",
-  "author": "Bill Ingalls"
+  "author": "U.S. House of Representatives",
+  "id": "02"
  },
  {
-  "id": "03",
   "file": "face03.jpg",
-  "person": "Jasmin Moghbeli",
-  "source": "https://commons.wikimedia.org/wiki/File:Jasmin_Moghbeli_official_portrait.jpg",
+  "person": "Judy Chu 赵美心",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Judy_Chu_2019-05-02.jpg",
   "license": "Public domain",
-  "author": "Bill Stafford"
+  "author": "Eric Connolly, House Creative Services",
+  "id": "03"
  },
  {
-  "id": "04",
   "file": "face04.jpg",
-  "person": "Jeanette Epps",
-  "source": "https://commons.wikimedia.org/wiki/File:Jsc2023e047050_alt_(cropped).jpg",
+  "person": "Mazie Hirono",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Mazie_Hirono,_official_portrait,_113th_Congress.jpg",
   "license": "Public domain",
-  "author": "BILL STAFFORD // NASA JSC"
+  "author": "United States Senate",
+  "id": "04"
  },
  {
-  "id": "05",
   "file": "face05.jpg",
-  "person": "Sunita Williams",
-  "source": "https://commons.wikimedia.org/wiki/File:Sunita_Williams_in_2018.jpg",
+  "person": "Young Kim",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:Young_Kim_117th_U.S_Congress.jpg",
   "license": "Public domain",
-  "author": "Robert Markowitz"
+  "author": "Office of Congresswoman Young Kim",
+  "id": "05"
  },
  {
-  "id": "06",
   "file": "face06.jpg",
-  "person": "Mae Jemison",
-  "source": "https://commons.wikimedia.org/wiki/File:Mae_Carol_Jemison.jpg",
+  "person": "Michelle Steel",
+  "sex": "女",
+  "source": "https://commons.wikimedia.org/wiki/File:United_States_Ambassador_to_South_Korea_Michelle_Eunjoo_Steel.jpg",
   "license": "Public domain",
-  "author": "NASA"
+  "author": "United States Department of State",
+  "id": "06"
  },
  {
-  "id": "07",
   "file": "face07.jpg",
-  "person": "Ellen Ochoa",
-  "source": "https://commons.wikimedia.org/wiki/File:Ellen_Ochoa.jpg",
+  "person": "Ted Lieu 刘云平",
+  "sex": "男",
+  "source": "https://commons.wikimedia.org/wiki/File:Congressman_Ted_Lieu_official_portrait.jpg",
   "license": "Public domain",
-  "author": "NASA"
+  "author": "U.S. House Office of Photography",
+  "id": "07"
  },
  {
-  "id": "08",
   "file": "face08.jpg",
-  "person": "Victor Glover",
-  "source": "https://commons.wikimedia.org/wiki/File:Jsc2023e0016433_alt.jpg",
+  "person": "Gary Locke 骆家辉",
+  "sex": "男",
+  "source": "https://commons.wikimedia.org/wiki/File:Gary_Locke_official_portrait.jpg",
   "license": "Public domain",
-  "author": "Josh Valcarcel"
+  "author": "United States Department of Commerce",
+  "id": "08"
  },
  {
-  "id": "09",
   "file": "face09.jpg",
   "person": "Jonny Kim",
+  "sex": "男",
   "source": "https://commons.wikimedia.org/wiki/File:Expedition_73_(jsc2024e067200_alt)_(cropped).jpg",
   "license": "Public domain",
-  "author": "NASA Johnson Space Center / Josh Valcarcel – NASA – John"
+  "author": "NASA Johnson Space Center / Josh Valcarcel – NASA – John",
+  "id": "09"
  },
  {
-  "id": "10",
   "file": "face10.jpg",
-  "person": "Raja Chari",
-  "source": "https://commons.wikimedia.org/wiki/File:Brig_Gen_Raja_J._Chari.jpg",
+  "person": "Mark Takano",
+  "sex": "男",
+  "source": "https://commons.wikimedia.org/wiki/File:Mark_Takano_118th_Congress.jpeg",
   "license": "Public domain",
-  "author": "U.S. Air Force"
+  "author": "House Creative Services",
+  "id": "10"
  }
 ]
